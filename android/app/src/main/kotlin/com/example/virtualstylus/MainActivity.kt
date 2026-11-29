@@ -76,7 +76,21 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun getHardwareDecoders(): Map<String, Boolean> {
+    private fun normalizeDecoderTag(codecName: String): String {
+        val lower = codecName.lowercase()
+        return when {
+            lower.contains("qti") || lower.contains("qcom") -> "Qualcomm"
+            lower.contains("exynos") -> "Exynos"
+            lower.contains("sec.") -> "Samsung"
+            lower.contains("mtk") -> "MediaTek"
+            lower.contains("kirin") || lower.contains("hisi") -> "Kirin"
+            lower.contains("rk.") -> "Rockchip"
+            lower.contains("amlogic") -> "Amlogic"
+            else -> codecName
+        }
+    }
+
+    private fun getHardwareDecoders(): Map<String, Any> {
         val mimeMap = mapOf(
             "h264" to "video/avc",
             "h265" to "video/hevc",
@@ -84,12 +98,19 @@ class MainActivity : FlutterActivity() {
             "vp9" to "video/x-vnd.on2.vp9",
             "av1" to "video/av01"
         )
-        val result = mutableMapOf(
+        val flags = mutableMapOf<String, Any>(
             "h264" to false,
             "h265" to false,
             "vp8" to false,
             "vp9" to false,
             "av1" to false
+        )
+        val details = mutableMapOf<String, MutableList<String>>(
+            "h264" to mutableListOf(),
+            "h265" to mutableListOf(),
+            "vp8" to mutableListOf(),
+            "vp9" to mutableListOf(),
+            "av1" to mutableListOf()
         )
 
         try {
@@ -106,11 +127,16 @@ class MainActivity : FlutterActivity() {
                 }
                 if (!isHardware) continue
 
+                val tag = normalizeDecoderTag(info.name)
                 for (type in info.supportedTypes) {
                     val lowerType = type.lowercase()
                     for ((key, mime) in mimeMap) {
                         if (lowerType == mime) {
-                            result[key] = true
+                            flags[key] = true
+                            val list = details[key]!!
+                            if (!list.contains(tag)) {
+                                list.add(tag)
+                            }
                         }
                     }
                 }
@@ -119,6 +145,7 @@ class MainActivity : FlutterActivity() {
             // Fall back to false map if MediaCodecList is unavailable.
         }
 
-        return result
+        flags["details"] = details
+        return flags
     }
 }

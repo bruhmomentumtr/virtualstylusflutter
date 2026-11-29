@@ -189,11 +189,23 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     } catch (_) {}
 
     Map<String, bool> hwMap = {};
+    Map<String, List<String>> engineMap = {};
     try {
       final raw = await _channel.invokeMethod('getHardwareEncoders');
       if (raw is Map) {
         for (final entry in raw.entries) {
-          hwMap[entry.key.toString()] = entry.value == true;
+          final key = entry.key.toString();
+          if (key == 'details' && entry.value is Map) {
+            final details = entry.value as Map;
+            for (final dEntry in details.entries) {
+              if (dEntry.value is List) {
+                engineMap[dEntry.key.toString()] =
+                    (dEntry.value as List).map((e) => e.toString()).toList();
+              }
+            }
+          } else {
+            hwMap[key] = entry.value == true;
+          }
         }
       }
     } catch (e) {
@@ -213,6 +225,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       caps[codec] = CodecCapability(
         supported: webrtcSupported.contains(codec) || nativeHwSupported,
         hardware: isHw,
+        engines: engineMap[codec.name] ?? const [],
       );
     }
 
@@ -1011,6 +1024,34 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                             );
                           }).toList(),
                         ),
+                        if (_codecCapabilities.isNotEmpty) ...[
+                          const SizedBox(height: 10),
+                          Container(
+                            width: 380,
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(0.25),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: Colors.white.withOpacity(0.06)),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  'PC HW: ${formatDetectedHardwareSummary(_codecCapabilities)}',
+                                  style: const TextStyle(color: Colors.white60, fontSize: 11),
+                                ),
+                                if (_tabletCodecCapabilities.isNotEmpty) ...[
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    'Tab HW: ${formatDetectedHardwareSummary(_tabletCodecCapabilities)}',
+                                    style: const TextStyle(color: Colors.white60, fontSize: 11),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ],
                         if (_liveStatsSummary != null) ...[
                           const SizedBox(height: 10),
                           Text(

@@ -201,11 +201,23 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     } catch (_) {}
 
     Map<String, bool> hwMap = {};
+    Map<String, List<String>> engineMap = {};
     try {
       final raw = await _deviceChannel.invokeMethod('getHardwareDecoders');
       if (raw is Map) {
         for (final entry in raw.entries) {
-          hwMap[entry.key.toString()] = entry.value == true;
+          final key = entry.key.toString();
+          if (key == 'details' && entry.value is Map) {
+            final details = entry.value as Map;
+            for (final dEntry in details.entries) {
+              if (dEntry.value is List) {
+                engineMap[dEntry.key.toString()] =
+                    (dEntry.value as List).map((e) => e.toString()).toList();
+              }
+            }
+          } else {
+            hwMap[key] = entry.value == true;
+          }
         }
       }
     } catch (e) {
@@ -224,6 +236,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       caps[codec] = CodecCapability(
         supported: webrtcSupported.contains(codec) || nativeHwSupported,
         hardware: isHw,
+        engines: engineMap[codec.name] ?? const [],
       );
     }
 
@@ -830,6 +843,35 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
             );
           }).toList(),
         ),
+        if (_pcCodecCapabilities.isNotEmpty || _tabletCodecCapabilities.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.25),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: Colors.white.withOpacity(0.06)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (_pcCodecCapabilities.isNotEmpty)
+                  Text(
+                    'PC HW: ${formatDetectedHardwareSummary(_pcCodecCapabilities)}',
+                    style: const TextStyle(color: Colors.white60, fontSize: 10),
+                  ),
+                if (_tabletCodecCapabilities.isNotEmpty) ...[
+                  if (_pcCodecCapabilities.isNotEmpty) const SizedBox(height: 2),
+                  Text(
+                    'Tab HW: ${formatDetectedHardwareSummary(_tabletCodecCapabilities)}',
+                    style: const TextStyle(color: Colors.white60, fontSize: 10),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }

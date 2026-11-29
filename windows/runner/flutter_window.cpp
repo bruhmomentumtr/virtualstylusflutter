@@ -29,7 +29,45 @@ constexpr GUID MakeVideoSubtype(DWORD fourcc) {
               {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 }
 
-bool HasHardwareVideoEncoder(const GUID& subtype) {
+std::string WideToUtf8Local(const std::wstring& w) {
+  if (w.empty()) return {};
+  int needed = WideCharToMultiByte(
+      CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr,
+      nullptr);
+  if (needed <= 0) return {};
+  std::string out(static_cast<size_t>(needed), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                      out.data(), needed, nullptr, nullptr);
+  return out;
+}
+
+std::string NormalizeEncoderTag(const std::string& raw_name) {
+  std::string lower = raw_name;
+  for (char& ch : lower) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (lower.find("nvidia") != std::string::npos ||
+      lower.find("nvenc") != std::string::npos) {
+    return "NVENC";
+  }
+  if (lower.find("intel") != std::string::npos ||
+      lower.find("quick sync") != std::string::npos ||
+      lower.find("qsv") != std::string::npos) {
+    return "QSV";
+  }
+  if (lower.find("amd") != std::string::npos ||
+      lower.find("amf") != std::string::npos ||
+      lower.find("radeon") != std::string::npos) {
+    return "AMF";
+  }
+  if (lower.find("qualcomm") != std::string::npos) {
+    return "Qualcomm";
+  }
+  return raw_name.empty() ? "GPU HW" : raw_name;
+}
+
+std::vector<std::string> GetWorkingHardwareEncoders(const GUID& subtype) {
+  std::vector<std::string> found;
   MFT_REGISTER_TYPE_INFO output_type = {};
   output_type.guidMajorType = MFMediaType_Video;
   output_type.guidSubtype = subtype;
@@ -44,28 +82,40 @@ bool HasHardwareVideoEncoder(const GUID& subtype) {
       &activates,
       &count);
   if (FAILED(hr) || activates == nullptr) {
-    return false;
+    return found;
   }
 
-  // Verify at least one enumerated MFT actually activates on this GPU.
-  // Drivers often register stub MFTs for newer codecs (e.g., AV1/VP9) that
-  // return E_FAIL from ActivateObject when the silicon lacks that encoder.
-  bool found_working_hw = false;
+  // Verify each enumerated MFT actually activates on this GPU and collect its
+  // hardware vendor tag (NVENC, QSV, AMF, etc.).
   for (UINT32 i = 0; i < count; ++i) {
     if (activates[i] == nullptr) continue;
-    if (!found_working_hw) {
-      IMFTransform* transform = nullptr;
-      HRESULT act_hr = activates[i]->ActivateObject(IID_PPV_ARGS(&transform));
-      if (SUCCEEDED(act_hr) && transform != nullptr) {
-        found_working_hw = true;
-        transform->Release();
-        activates[i]->ShutdownObject();
+    IMFTransform* transform = nullptr;
+    HRESULT act_hr = activates[i]->ActivateObject(IID_PPV_ARGS(&transform));
+    if (SUCCEEDED(act_hr) && transform != nullptr) {
+      std::string raw_name;
+      UINT32 name_len = 0;
+      if (SUCCEEDED(activates[i]->GetStringLength(
+              MFT_FRIENDLY_NAME_Attribute, &name_len)) &&
+          name_len > 0) {
+        std::wstring wname(name_len + 1, L'\0');
+        if (SUCCEEDED(activates[i]->GetString(
+                MFT_FRIENDLY_NAME_Attribute, wname.data(), name_len + 1,
+                &name_len))) {
+          wname.resize(name_len);
+          raw_name = WideToUtf8Local(wname);
+        }
       }
+      const std::string tag = NormalizeEncoderTag(raw_name);
+      if (std::find(found.begin(), found.end(), tag) == found.end()) {
+        found.push_back(tag);
+      }
+      transform->Release();
+      activates[i]->ShutdownObject();
     }
     activates[i]->Release();
   }
   CoTaskMemFree(activates);
-  return found_working_hw;
+  return found;
 }
 
 constexpr DWORD kTouchDownFlags =
@@ -419,29 +469,32 @@ bool FlutterWindow::OnCreate() {
         if (call.method_name() == "getHardwareEncoders") {
           HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
           flutter::EncodableMap encoders;
+          flutter::EncodableMap details;
+          auto addCodec = [&](const char* key, const GUID& subtype) {
+            std::vector<std::string> list;
+            if (SUCCEEDED(mf_hr)) {
+              list = GetWorkingHardwareEncoders(subtype);
+            }
+            encoders[flutter::EncodableValue(key)] =
+                flutter::EncodableValue(!list.empty());
+            flutter::EncodableList enc_list;
+            for (const auto& name : list) {
+              enc_list.push_back(flutter::EncodableValue(name));
+            }
+            details[flutter::EncodableValue(key)] =
+                flutter::EncodableValue(enc_list);
+          };
+
+          addCodec("h264", MakeVideoSubtype(MakeFourCC('H', '2', '6', '4')));
+          addCodec("h265", MakeVideoSubtype(MakeFourCC('H', 'E', 'V', 'C')));
+          addCodec("vp8", MakeVideoSubtype(MakeFourCC('V', 'P', '8', '0')));
+          addCodec("vp9", MakeVideoSubtype(MakeFourCC('V', 'P', '9', '0')));
+          addCodec("av1", MakeVideoSubtype(MakeFourCC('A', 'V', '0', '1')));
+          encoders[flutter::EncodableValue("details")] =
+              flutter::EncodableValue(details);
+
           if (SUCCEEDED(mf_hr)) {
-            encoders[flutter::EncodableValue("h264")] = flutter::EncodableValue(
-                HasHardwareVideoEncoder(
-                    MakeVideoSubtype(MakeFourCC('H', '2', '6', '4'))));
-            encoders[flutter::EncodableValue("h265")] = flutter::EncodableValue(
-                HasHardwareVideoEncoder(
-                    MakeVideoSubtype(MakeFourCC('H', 'E', 'V', 'C'))));
-            encoders[flutter::EncodableValue("vp8")] = flutter::EncodableValue(
-                HasHardwareVideoEncoder(
-                    MakeVideoSubtype(MakeFourCC('V', 'P', '8', '0'))));
-            encoders[flutter::EncodableValue("vp9")] = flutter::EncodableValue(
-                HasHardwareVideoEncoder(
-                    MakeVideoSubtype(MakeFourCC('V', 'P', '9', '0'))));
-            encoders[flutter::EncodableValue("av1")] = flutter::EncodableValue(
-                HasHardwareVideoEncoder(
-                    MakeVideoSubtype(MakeFourCC('A', 'V', '0', '1'))));
             MFShutdown();
-          } else {
-            encoders[flutter::EncodableValue("h264")] = flutter::EncodableValue(false);
-            encoders[flutter::EncodableValue("h265")] = flutter::EncodableValue(false);
-            encoders[flutter::EncodableValue("vp8")] = flutter::EncodableValue(false);
-            encoders[flutter::EncodableValue("vp9")] = flutter::EncodableValue(false);
-            encoders[flutter::EncodableValue("av1")] = flutter::EncodableValue(false);
           }
           result->Success(flutter::EncodableValue(encoders));
           return;

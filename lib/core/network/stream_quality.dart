@@ -7,10 +7,12 @@ enum VideoCodecPreference { auto, vp8, h264, vp9, h265, av1 }
 class CodecCapability {
   final bool supported;
   final bool hardware;
+  final List<String> engines;
 
   const CodecCapability({
     required this.supported,
     required this.hardware,
+    this.engines = const [],
   });
 
   /// Badge text:
@@ -26,17 +28,46 @@ class CodecCapability {
   Map<String, dynamic> toMap() => {
         'supported': supported,
         'hardware': hardware,
+        'engines': engines,
       };
 
   factory CodecCapability.fromMap(Map<dynamic, dynamic>? map) {
     if (map == null) {
       return const CodecCapability(supported: false, hardware: false);
     }
+    final rawEngines = map['engines'];
+    final parsedEngines = <String>[];
+    if (rawEngines is List) {
+      for (final e in rawEngines) {
+        final s = e.toString();
+        if (s.isNotEmpty) parsedEngines.add(s);
+      }
+    }
     return CodecCapability(
       supported: map['supported'] == true,
       hardware: map['hardware'] == true,
+      engines: parsedEngines,
     );
   }
+}
+
+/// Formats a concise list of detected hardware engines per codec, e.g.
+/// `H264 (NVENC, QSV) • H265 (NVENC)`.
+String formatDetectedHardwareSummary(
+  Map<VideoCodecPreference, CodecCapability> caps,
+) {
+  final parts = <String>[];
+  for (final codec in VideoCodecPreference.values) {
+    if (codec == VideoCodecPreference.auto) continue;
+    final cap = caps[codec];
+    if (cap == null || !cap.hardware) continue;
+    if (cap.engines.isNotEmpty) {
+      parts.add('${codec.label} (${cap.engines.join(', ')})');
+    } else {
+      parts.add(codec.label);
+    }
+  }
+  return parts.isEmpty ? 'None (Software)' : parts.join(' • ');
 }
 
 extension VideoCodecPreferenceExt on VideoCodecPreference {
