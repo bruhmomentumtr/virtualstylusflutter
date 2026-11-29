@@ -31,6 +31,9 @@ class MainActivity : FlutterActivity() {
                 "getHardwareDecoders" -> {
                     result.success(getHardwareDecoders())
                 }
+                "getDisplayRefreshRate" -> {
+                    result.success(getDisplayRefreshRate())
+                }
                 "startNativeVideo" -> {
                     val hostIp = call.argument<String>("hostIp") ?: ""
                     val port = call.argument<Int>("port") ?: 4002
@@ -57,6 +60,20 @@ class MainActivity : FlutterActivity() {
         hwVideoPlayer?.stop()
         hwVideoPlayer = null
         super.onDestroy()
+    }
+
+    private fun getDisplayRefreshRate(): Int {
+        return try {
+            val rate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.refreshRate
+            }
+            (rate?.toInt() ?: 60).coerceIn(30, 240)
+        } catch (_: Exception) {
+            60
+        }
     }
 
     private fun getHardwareDecoders(): Map<String, Boolean> {

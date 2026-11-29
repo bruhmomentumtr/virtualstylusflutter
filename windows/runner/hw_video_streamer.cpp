@@ -301,8 +301,8 @@ struct HwPipeline {
   bool Init(const HwVideoStreamer::Config& cfg) {
     Shutdown();
     hevc = cfg.use_hevc;
-    fps = std::clamp(cfg.fps, 15, 120);
-    bitrate_bps = std::clamp(cfg.max_mbps, 2, 40) * 1000000;
+    fps = std::clamp(cfg.fps, 15, 240);
+    bitrate_bps = std::clamp(cfg.max_mbps, 2, 100) * 1000000;
 
     // 1. Create D3D11 device on primary adapter.
     D3D_FEATURE_LEVEL feature_levels[] = {D3D_FEATURE_LEVEL_11_1,
@@ -541,8 +541,9 @@ struct HwPipeline {
     if (!mft_provides) {
       if (FAILED(MFCreateSample(&alloc_sample))) return false;
       ComPtr<IMFMediaBuffer> buf;
-      DWORD cb = stream_info.cbSize > 0 ? stream_info.cbSize
-                                        : static_cast<DWORD>(enc_w * enc_h);
+      DWORD cb = stream_info.cbSize > 0
+                     ? stream_info.cbSize
+                     : static_cast<DWORD>(enc_w * enc_h * 2);
       if (FAILED(MFCreateMemoryBuffer(cb, &buf))) return false;
       alloc_sample->AddBuffer(buf.Get());
       out_data.pSample = alloc_sample.Get();
@@ -746,7 +747,7 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
       int nodelay = 1;
       setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY,
                  reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-      int sndbuf = 256 * 1024;
+      int sndbuf = 1024 * 1024;
       setsockopt(accepted, SOL_SOCKET, SO_SNDBUF,
                  reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
       DWORD send_timeout = 500;

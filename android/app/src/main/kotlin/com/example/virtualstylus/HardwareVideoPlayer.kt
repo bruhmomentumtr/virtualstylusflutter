@@ -30,6 +30,7 @@ class HardwareVideoPlayer(
     private val currentWidth = AtomicInteger(0)
     private val currentHeight = AtomicInteger(0)
     private val currentFps = AtomicInteger(0)
+    private val configuredFps = AtomicInteger(60)
     @Volatile private var currentCodecName: String = ""
     @Volatile private var currentDecoderName: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -87,6 +88,8 @@ class HardwareVideoPlayer(
         textureEntry?.surfaceTexture()?.setDefaultBufferSize(width, height)
         currentWidth.set(width)
         currentHeight.set(height)
+        val clampedFps = fps.coerceIn(15, 240)
+        configuredFps.set(clampedFps)
         currentCodecName = if (isHevc) "H265" else "H264"
         mainHandler.post { onDimensionsChanged(width, height) }
 
@@ -95,7 +98,7 @@ class HardwareVideoPlayer(
         currentDecoderName = codec.name
         val format = MediaFormat.createVideoFormat(mime, width, height)
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        format.setInteger(MediaFormat.KEY_OPERATING_RATE, fps.coerceIn(30, 120))
+        format.setInteger(MediaFormat.KEY_OPERATING_RATE, clampedFps)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
@@ -159,12 +162,12 @@ class HardwareVideoPlayer(
             try {
                 socket = Socket()
                 socket.tcpNoDelay = true
-                socket.receiveBufferSize = 256 * 1024
+                socket.receiveBufferSize = 1024 * 1024
                 socket.connect(InetSocketAddress(hostIp, port), 3000)
                 activeSocket = socket
 
-                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 65536))
-                var payloadBuf = ByteArray(256 * 1024)
+                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 131072))
+                var payloadBuf = ByteArray(512 * 1024)
 
                 while (running.get()) {
                     val pktType = input.readUnsignedByte()
@@ -192,7 +195,8 @@ class HardwareVideoPlayer(
                             if (inBuf != null) {
                                 inBuf.clear()
                                 inBuf.put(payloadBuf, 0, size)
-                                val ptsUs = ptsCounter.incrementAndGet() * 16_666L
+                                val frameUs = 1_000_000L / configuredFps.get().coerceIn(15, 240)
+                                val ptsUs = ptsCounter.incrementAndGet() * frameUs
                                 val codecFlags = if ((flags and 1) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                                 codec.queueInputBuffer(inIndex, 0, size, ptsUs, codecFlags)
                             }

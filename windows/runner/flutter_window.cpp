@@ -405,6 +405,17 @@ bool FlutterWindow::OnCreate() {
           result->Success();
           return;
         }
+        if (call.method_name() == "getDisplayRefreshRate") {
+          DEVMODEW dm = {};
+          dm.dmSize = sizeof(dm);
+          int hz = 60;
+          if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+              dm.dmDisplayFrequency > 1) {
+            hz = static_cast<int>(dm.dmDisplayFrequency);
+          }
+          result->Success(flutter::EncodableValue(hz));
+          return;
+        }
         if (call.method_name() == "getHardwareEncoders") {
           HRESULT mf_hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
           flutter::EncodableMap encoders;

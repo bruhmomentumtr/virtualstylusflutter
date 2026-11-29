@@ -147,7 +147,32 @@ Future<Set<VideoCodecPreference>> probeWebRtcVideoCodecs() async {
 }
 
 const List<int> kManualResolutionHeights = <int>[0, 1440, 1080, 900, 720, 540];
-const List<int> kManualFpsOptions = <int>[30, 60, 90, 120];
+const List<int> kManualFpsOptions = <int>[30, 60, 90, 120, 144, 165, 240];
+const int kMaxManualMbps = 100;
+const int kMaxSupportedFps = 240;
+
+int computeEffectiveMaxHz(int? pcHz, int? tabletHz) {
+  final validPc = (pcHz != null && pcHz >= 30) ? pcHz.clamp(30, kMaxSupportedFps) : null;
+  final validTab =
+      (tabletHz != null && tabletHz >= 30) ? tabletHz.clamp(30, kMaxSupportedFps) : null;
+  if (validPc != null && validTab != null) {
+    return validPc < validTab ? validPc : validTab;
+  }
+  return validPc ?? validTab ?? 60;
+}
+
+List<int> buildFpsOptionsForMaxHz(int maxHz) {
+  final cappedMax = maxHz.clamp(30, kMaxSupportedFps);
+  final opts = <int>{};
+  for (final step in const [30, 60, 75, 90, 120, 144, 165, 240]) {
+    if (step <= cappedMax) {
+      opts.add(step);
+    }
+  }
+  opts.add(cappedMax);
+  final list = opts.toList()..sort();
+  return list;
+}
 
 class ManualStreamSettings {
   /// Target video height in pixels. `0` means Native (no downscaling).
@@ -158,7 +183,7 @@ class ManualStreamSettings {
   const ManualStreamSettings({
     this.targetHeight = 1080,
     this.fps = 60,
-    this.maxMbps = 15,
+    this.maxMbps = 25,
   });
 
   ManualStreamSettings copyWith({
@@ -186,11 +211,11 @@ class ManualStreamSettings {
     if (map == null) return const ManualStreamSettings();
     final rawHeight = (map['targetHeight'] as num?)?.toInt() ?? 1080;
     final rawFps = (map['fps'] as num?)?.toInt() ?? 60;
-    final rawMbps = (map['maxMbps'] as num?)?.toInt() ?? 15;
+    final rawMbps = (map['maxMbps'] as num?)?.toInt() ?? 25;
     return ManualStreamSettings(
       targetHeight: rawHeight < 0 ? 0 : rawHeight,
-      fps: rawFps.clamp(15, 120),
-      maxMbps: rawMbps.clamp(2, 40),
+      fps: rawFps.clamp(15, kMaxSupportedFps),
+      maxMbps: rawMbps.clamp(2, kMaxManualMbps),
     );
   }
 }
@@ -223,41 +248,43 @@ extension StreamQualityModeExt on StreamQualityMode {
   StreamQualityConfig resolveConfig({
     ManualStreamSettings manual = const ManualStreamSettings(),
     int sourceHeight = 1080,
+    int maxDisplayHz = 60,
   }) {
+    final displayHz = maxDisplayHz.clamp(30, kMaxSupportedFps);
     switch (this) {
       case StreamQualityMode.performance:
-        return const StreamQualityConfig(
+        return StreamQualityConfig(
           label: 'Performance',
           shortLabel: 'Perf',
-          description: 'Lowest latency • 60 FPS • 6 Mbps',
-          startBitrateKbps: 3000,
-          minBitrateKbps: 1000,
-          maxBitrateKbps: 6000,
-          maxFramerate: 60,
+          description: 'Lowest latency • $displayHz FPS • 12 Mbps',
+          startBitrateKbps: 6000,
+          minBitrateKbps: 2000,
+          maxBitrateKbps: 12000,
+          maxFramerate: displayHz,
           scaleResolutionDownBy: 1.5,
           degradationPreference: RTCDegradationPreference.MAINTAIN_FRAMERATE,
         );
       case StreamQualityMode.balanced:
-        return const StreamQualityConfig(
+        return StreamQualityConfig(
           label: 'Balanced',
           shortLabel: 'Bal',
-          description: 'Native res • 60 FPS • 12 Mbps',
-          startBitrateKbps: 6000,
-          minBitrateKbps: 1500,
-          maxBitrateKbps: 12000,
-          maxFramerate: 60,
+          description: 'Native res • $displayHz FPS • 25 Mbps',
+          startBitrateKbps: 12000,
+          minBitrateKbps: 4000,
+          maxBitrateKbps: 25000,
+          maxFramerate: displayHz,
           scaleResolutionDownBy: 1.0,
           degradationPreference: RTCDegradationPreference.MAINTAIN_FRAMERATE,
         );
       case StreamQualityMode.quality:
-        return const StreamQualityConfig(
+        return StreamQualityConfig(
           label: 'Quality',
           shortLabel: 'HQ',
-          description: 'Native res • 60 FPS • 25 Mbps',
-          startBitrateKbps: 10000,
-          minBitrateKbps: 2500,
-          maxBitrateKbps: 25000,
-          maxFramerate: 60,
+          description: 'Native res • $displayHz FPS • 50 Mbps',
+          startBitrateKbps: 25000,
+          minBitrateKbps: 8000,
+          maxBitrateKbps: 50000,
+          maxFramerate: displayHz,
           scaleResolutionDownBy: 1.0,
           degradationPreference: RTCDegradationPreference.MAINTAIN_RESOLUTION,
         );
@@ -266,18 +293,20 @@ extension StreamQualityModeExt on StreamQualityMode {
         if (manual.targetHeight > 0 && sourceHeight > manual.targetHeight) {
           scale = (sourceHeight / manual.targetHeight).clamp(1.0, 4.0);
         }
-        final int maxKbps = manual.maxMbps.clamp(2, 40) * 1000;
+        final int clampedFps = manual.fps.clamp(15, displayHz);
+        final int clampedMbps = manual.maxMbps.clamp(2, kMaxManualMbps);
+        final int maxKbps = clampedMbps * 1000;
         final int startKbps = (maxKbps * 0.6).round().clamp(1000, maxKbps);
         final int minKbps = (maxKbps * 0.2).round().clamp(500, startKbps);
         return StreamQualityConfig(
           label: 'Manual',
           shortLabel: 'Man',
           description:
-              '${manual.resolutionLabel} • ${manual.fps} FPS • ${manual.maxMbps} Mbps',
+              '${manual.resolutionLabel} • $clampedFps FPS • $clampedMbps Mbps',
           startBitrateKbps: startKbps,
           minBitrateKbps: minKbps,
           maxBitrateKbps: maxKbps,
-          maxFramerate: manual.fps.clamp(15, 120),
+          maxFramerate: clampedFps,
           scaleResolutionDownBy: scale,
           degradationPreference: RTCDegradationPreference.MAINTAIN_FRAMERATE,
         );

@@ -78,6 +78,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   int? _nativeTextureId;
   int _nativeVideoWidth = 0;
   int _nativeVideoHeight = 0;
+  int _tabletRefreshRate = 60;
+  int? _pcRefreshRate;
   String? _connectedHostIp;
   StreamQualityMode _qualityMode = StreamQualityMode.balanced;
   ManualStreamSettings _manualSettings = const ManualStreamSettings();
@@ -88,8 +90,13 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   RTCPeerConnection? _peerConnection;
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
 
-  StreamQualityConfig get _activeQualityConfig =>
-      _qualityMode.resolveConfig(manual: _manualSettings);
+  int get _effectiveMaxHz =>
+      computeEffectiveMaxHz(_pcRefreshRate, _tabletRefreshRate);
+
+  StreamQualityConfig get _activeQualityConfig => _qualityMode.resolveConfig(
+        manual: _manualSettings,
+        maxDisplayHz: _effectiveMaxHz,
+      );
 
   VideoCodecPreference get _effectiveCodec =>
       _videoCodec == VideoCodecPreference.auto
@@ -186,6 +193,13 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   Future<void> _detectTabletCodecCapabilities() async {
+    try {
+      final hz = await _deviceChannel.invokeMethod<int>('getDisplayRefreshRate');
+      if (hz != null && hz >= 30) {
+        _tabletRefreshRate = hz.clamp(30, kMaxSupportedFps);
+      }
+    } catch (_) {}
+
     Map<String, bool> hwMap = {};
     try {
       final raw = await _deviceChannel.invokeMethod('getHardwareDecoders');
@@ -232,6 +246,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     }
     _signaler?.sendMessage({
       'type': 'tablet_codec_capabilities',
+      'tabletHz': _tabletRefreshRate,
       'capabilities': serialized,
     });
   }
@@ -240,7 +255,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     final prefs = await SharedPreferences.getInstance();
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
-    final savedMbps = prefs.getInt('manualMaxMbps') ?? 15;
+    final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
     setState(() {
       _shortcutsOnLeft = prefs.getBool('shortcutsOnLeft') ?? true;
       _mirrorScreen = prefs.getBool('mirrorScreen') ?? true;
@@ -248,8 +263,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       _videoCodec = videoCodecPreferenceFromName(prefs.getString('videoCodecPreference'));
       _manualSettings = ManualStreamSettings(
         targetHeight: savedHeight < 0 ? 0 : savedHeight,
-        fps: savedFps.clamp(15, 120),
-        maxMbps: savedMbps.clamp(2, 40),
+        fps: savedFps.clamp(15, kMaxSupportedFps),
+        maxMbps: savedMbps.clamp(2, kMaxManualMbps),
       );
       final savedShortcuts = prefs.getString('shortcuts');
       if (savedShortcuts != null) {
@@ -398,8 +413,12 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         }
       }
       final pcCodec = message['codec'] as String?;
+      final pcHz = (message['pcHz'] as num?)?.toInt();
       setState(() {
         _pcCodecCapabilities = parsed;
+        if (pcHz != null && pcHz >= 30) {
+          _pcRefreshRate = pcHz.clamp(30, kMaxSupportedFps);
+        }
         if (pcCodec != null) {
           _videoCodec = videoCodecPreferenceFromName(pcCodec);
         }
@@ -660,15 +679,17 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
           }).toList(),
         ),
         const SizedBox(height: 12),
-        const Text(
-          'FPS',
-          style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+        Text(
+          _pcRefreshRate != null
+              ? 'FPS (PC: ${_pcRefreshRate}Hz • Tab: ${_tabletRefreshRate}Hz)'
+              : 'FPS (Tab: ${_tabletRefreshRate}Hz)',
+          style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 6),
         Wrap(
           spacing: 6,
           runSpacing: 6,
-          children: kManualFpsOptions.map((fps) {
+          children: buildFpsOptionsForMaxHz(_effectiveMaxHz).map((fps) {
             final selected = current.fps == fps;
             return ChoiceChip(
               label: Text('$fps', style: const TextStyle(fontSize: 12)),
@@ -697,10 +718,10 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
           ],
         ),
         Slider(
-          value: current.maxMbps.toDouble().clamp(2.0, 40.0),
+          value: current.maxMbps.toDouble().clamp(2.0, kMaxManualMbps.toDouble()),
           min: 2,
-          max: 40,
-          divisions: 38,
+          max: kMaxManualMbps.toDouble(),
+          divisions: kMaxManualMbps - 2,
           activeColor: Colors.blueAccent,
           inactiveColor: Colors.white24,
           onChanged: (val) => onChanged(current.copyWith(maxMbps: val.round())),
@@ -853,7 +874,10 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                   setDialogState(() => liveStats = s);
                 }
               });
-              final resolved = dialogMode.resolveConfig(manual: dialogManual);
+              final resolved = dialogMode.resolveConfig(
+                manual: dialogManual,
+                maxDisplayHz: _effectiveMaxHz,
+              );
               return SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

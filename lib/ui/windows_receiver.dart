@@ -32,6 +32,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   Map<VideoCodecPreference, CodecCapability> _codecCapabilities = {};
   Map<VideoCodecPreference, CodecCapability> _tabletCodecCapabilities = {};
   int _captureSourceHeight = 1080;
+  int _pcRefreshRate = 60;
+  int? _tabletRefreshRate;
   String? _captureSourceId;
   int _currentCaptureFps = 0;
   String? _connectedIp;
@@ -66,7 +68,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       'useHevc': _effectiveCodec == VideoCodecPreference.h265,
       'targetHeight': targetHeight,
       'fps': cfg.maxFramerate,
-      'maxMbps': (cfg.maxBitrateKbps / 1000).round().clamp(2, 40),
+      'maxMbps': (cfg.maxBitrateKbps / 1000).round().clamp(2, kMaxManualMbps),
       'port': 4002,
     };
   }
@@ -106,9 +108,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     await _setupWebRtcAndSendOffer();
   }
 
+  int get _effectiveMaxHz =>
+      computeEffectiveMaxHz(_pcRefreshRate, _tabletRefreshRate);
+
   StreamQualityConfig get _activeQualityConfig => _qualityMode.resolveConfig(
         manual: _manualSettings,
         sourceHeight: _captureSourceHeight,
+        maxDisplayHz: _effectiveMaxHz,
       );
 
   int _detectScreenHeight() {
@@ -175,6 +181,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   Future<void> _detectCodecCapabilities() async {
+    try {
+      final hz = await _channel.invokeMethod<int>('getDisplayRefreshRate');
+      if (hz != null && hz >= 30) {
+        _pcRefreshRate = hz.clamp(30, kMaxSupportedFps);
+      }
+    } catch (_) {}
+
     Map<String, bool> hwMap = {};
     try {
       final raw = await _channel.invokeMethod('getHardwareEncoders');
@@ -225,6 +238,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     _signaler?.sendMessage({
       'type': 'codec_capabilities',
       'codec': _videoCodec.name,
+      'pcHz': _pcRefreshRate,
       'capabilities': serialized,
     });
   }
@@ -235,15 +249,15 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     final savedCodec = prefs.getString('videoCodecPreference');
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
-    final savedMbps = prefs.getInt('manualMaxMbps') ?? 15;
+    final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
     if (mounted) {
       setState(() {
         _qualityMode = streamQualityModeFromName(savedMode);
         _videoCodec = videoCodecPreferenceFromName(savedCodec);
         _manualSettings = ManualStreamSettings(
           targetHeight: savedHeight < 0 ? 0 : savedHeight,
-          fps: savedFps.clamp(15, 120),
-          maxMbps: savedMbps.clamp(2, 40),
+          fps: savedFps.clamp(15, kMaxSupportedFps),
+          maxMbps: savedMbps.clamp(2, kMaxManualMbps),
         );
       });
     }
@@ -413,6 +427,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         setState(() {
           _connectedIp = null;
           _tabletCodecCapabilities = {};
+          _tabletRefreshRate = null;
           _liveStatsSummary = null;
         });
         _server.lockedIp = null;
@@ -552,12 +567,25 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
           }
         }
       }
+      final tabHz = (message['tabletHz'] as num?)?.toInt();
       if (mounted) {
         setState(() {
           _tabletCodecCapabilities = parsed;
+          if (tabHz != null && tabHz >= 30) {
+            _tabletRefreshRate = tabHz.clamp(30, kMaxSupportedFps);
+          }
         });
       } else {
         _tabletCodecCapabilities = parsed;
+        if (tabHz != null && tabHz >= 30) {
+          _tabletRefreshRate = tabHz.clamp(30, kMaxSupportedFps);
+        }
+      }
+      // Update active stream if display Hz cap changed (e.g., 144Hz PC + 120Hz tablet).
+      if (_usingNativeHwStream) {
+        try {
+          await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+        } catch (_) {}
       }
       return;
     }
@@ -832,15 +860,17 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                                   }).toList(),
                                 ),
                                 const SizedBox(height: 12),
-                                const Text(
-                                  'FPS',
-                                  style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                                Text(
+                                  _tabletRefreshRate != null
+                                      ? 'FPS (PC: ${_pcRefreshRate}Hz • Tab: ${_tabletRefreshRate}Hz)'
+                                      : 'FPS (PC: ${_pcRefreshRate}Hz)',
+                                  style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
                                 ),
                                 const SizedBox(height: 6),
                                 Wrap(
                                   spacing: 6,
                                   runSpacing: 6,
-                                  children: kManualFpsOptions.map((fps) {
+                                  children: buildFpsOptionsForMaxHz(_effectiveMaxHz).map((fps) {
                                     final selected = _manualSettings.fps == fps;
                                     return ChoiceChip(
                                       label: Text('$fps', style: const TextStyle(fontSize: 12)),
@@ -872,10 +902,10 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                                   ],
                                 ),
                                 Slider(
-                                  value: _manualSettings.maxMbps.toDouble().clamp(2.0, 40.0),
+                                  value: _manualSettings.maxMbps.toDouble().clamp(2.0, kMaxManualMbps.toDouble()),
                                   min: 2,
-                                  max: 40,
-                                  divisions: 38,
+                                  max: kMaxManualMbps.toDouble(),
+                                  divisions: kMaxManualMbps - 2,
                                   activeColor: Colors.blueAccent,
                                   inactiveColor: Colors.white24,
                                   onChanged: (val) => _setQualityMode(
