@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 #include "hw_video_streamer.h"
@@ -73,19 +74,59 @@ bool SendConfigPacket(SOCKET sock,
   return SendAll(sock, pkt, sizeof(pkt));
 }
 
+struct EncodedFrame {
+  std::vector<uint8_t> data;
+  bool is_keyframe = false;
+};
+
+bool ContainsKeyframeNal(const uint8_t* data, size_t len, bool hevc) {
+  if (!data || len < 5) return false;
+  const size_t scan_limit = (std::min)(len, static_cast<size_t>(512));
+  for (size_t i = 0; i + 4 < scan_limit; ++i) {
+    size_t nal_offset = 0;
+    if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
+      nal_offset = i + 3;
+    } else if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 &&
+               data[i + 3] == 0x01) {
+      nal_offset = i + 4;
+    }
+    if (nal_offset > 0 && nal_offset < len) {
+      const uint8_t b = data[nal_offset];
+      if (hevc) {
+        const uint8_t nal_type = (b >> 1) & 0x3F;
+        // IDR_W_RADL(19), IDR_N_LP(20), CRA(21), VPS(32), SPS(33)
+        if (nal_type == 19 || nal_type == 20 || nal_type == 21 ||
+            nal_type == 32 || nal_type == 33) {
+          return true;
+        }
+      } else {
+        const uint8_t nal_type = b & 0x1F;
+        // IDR(5), SPS(7)
+        if (nal_type == 5 || nal_type == 7) {
+          return true;
+        }
+      }
+      i = nal_offset;
+    }
+  }
+  return false;
+}
+
 bool SendFramePacket(SOCKET sock,
                      bool is_keyframe,
                      const uint8_t* payload,
-                     uint32_t size) {
-  uint8_t hdr[6];
-  hdr[0] = 0x02;
-  hdr[1] = is_keyframe ? 1 : 0;
-  hdr[2] = static_cast<uint8_t>(size & 0xFF);
-  hdr[3] = static_cast<uint8_t>((size >> 8) & 0xFF);
-  hdr[4] = static_cast<uint8_t>((size >> 16) & 0xFF);
-  hdr[5] = static_cast<uint8_t>((size >> 24) & 0xFF);
-  if (!SendAll(sock, hdr, sizeof(hdr))) return false;
-  return SendAll(sock, payload, size);
+                     uint32_t size,
+                     std::vector<uint8_t>* scratch_buf) {
+  scratch_buf->resize(6 + static_cast<size_t>(size));
+  uint8_t* pkt = scratch_buf->data();
+  pkt[0] = 0x02;
+  pkt[1] = is_keyframe ? 1 : 0;
+  pkt[2] = static_cast<uint8_t>(size & 0xFF);
+  pkt[3] = static_cast<uint8_t>((size >> 8) & 0xFF);
+  pkt[4] = static_cast<uint8_t>((size >> 16) & 0xFF);
+  pkt[5] = static_cast<uint8_t>((size >> 24) & 0xFF);
+  std::memcpy(pkt + 6, payload, size);
+  return SendAll(sock, pkt, scratch_buf->size());
 }
 
 std::string WideToUtf8(const std::wstring& w) {
@@ -170,7 +211,9 @@ struct HwPipeline {
     device.Reset();
   }
 
-  bool TryConfigureEncoderMft(IMFActivate* activate, const GUID& out_subtype) {
+  bool TryConfigureEncoderMft(IMFActivate* activate,
+                              const GUID& out_subtype,
+                              bool require_d3d_input) {
     ResetEncoderOnly();
     ComPtr<IMFTransform> candidate;
     if (FAILED(activate->ActivateObject(IID_PPV_ARGS(&candidate))) ||
@@ -193,7 +236,7 @@ struct HwPipeline {
       }
     }
 
-    // Unlock async MFT (required for Intel QSV, AMD AMF, and most NVENC MFTs).
+    // Unlock async MFT and explicitly request low-latency mode at MFT level.
     ComPtr<IMFAttributes> mft_attrs;
     if (SUCCEEDED(encoder->GetAttributes(&mft_attrs)) && mft_attrs) {
       UINT32 async_flag = 0;
@@ -203,23 +246,33 @@ struct HwPipeline {
         mft_attrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE);
         encoder.As(&event_gen);
       }
+      mft_attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
     }
 
     // Try zero-copy D3D11 device manager first; if this MFT lives on a
-    // different GPU adapter (hybrid laptops), we fall back to CPU NV12 below.
+    // different GPU adapter (hybrid laptops), we fall back to CPU NV12 in pass 2.
     if (dxgi_manager) {
       HRESULT d3d_hr = encoder->ProcessMessage(
           MFT_MESSAGE_SET_D3D_MANAGER,
           reinterpret_cast<ULONG_PTR>(dxgi_manager.Get()));
       use_d3d_input = SUCCEEDED(d3d_hr);
     }
+    if (require_d3d_input && !use_d3d_input) {
+      ResetEncoderOnly();
+      return false;
+    }
 
-    // Configure low-latency encoding via ICodecAPI (best-effort across vendors).
+    // Configure ultra-low-latency encoding via ICodecAPI (best-effort across vendors).
     if (SUCCEEDED(encoder.As(&codec_api)) && codec_api) {
       VARIANT v = {};
       v.vt = VT_BOOL;
       v.boolVal = VARIANT_TRUE;
       codec_api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+
+      // 0 = fastest encode / minimum latency; 100 = highest quality.
+      v.vt = VT_UI4;
+      v.ulVal = 0;
+      codec_api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
       v.vt = VT_UI4;
       v.ulVal = eAVEncCommonRateControlMode_CBR;
@@ -228,6 +281,15 @@ struct HwPipeline {
       v.vt = VT_UI4;
       v.ulVal = static_cast<ULONG>(bitrate_bps);
       codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+
+      v.vt = VT_UI4;
+      v.ulVal = static_cast<ULONG>(bitrate_bps);
+      codec_api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
+
+      // Tight VBV buffer (~100ms) prevents massive IDR spikes stalling Wi-Fi.
+      v.vt = VT_UI4;
+      v.ulVal = static_cast<ULONG>((std::max)(bitrate_bps / 10, 200000));
+      codec_api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
       // Zero B-frames for minimum latency on NVIDIA, Intel QSV, and AMD AMF.
       v.vt = VT_UI4;
@@ -272,7 +334,7 @@ struct HwPipeline {
     };
 
     if (!configureTypes()) {
-      if (use_d3d_input) {
+      if (use_d3d_input && !require_d3d_input) {
         // Hybrid GPU fallback: detach D3D manager and retry with CPU NV12 input.
         encoder->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
         use_d3d_input = false;
@@ -429,12 +491,18 @@ struct HwPipeline {
     }
 
     bool configured = false;
-    for (UINT32 i = 0; i < count; ++i) {
+    // Pass 1: prefer zero-copy D3D11 VRAM-to-VRAM encoder on same GPU as DXGI.
+    for (UINT32 i = 0; i < count && !configured; ++i) {
       if (!activates[i]) continue;
-      if (!configured) {
-        configured = TryConfigureEncoderMft(activates[i], out_subtype);
-      }
-      activates[i]->Release();
+      configured = TryConfigureEncoderMft(activates[i], out_subtype, true);
+    }
+    // Pass 2: hybrid GPU fallback (CPU NV12 transfer to discrete GPU encoder).
+    for (UINT32 i = 0; i < count && !configured; ++i) {
+      if (!activates[i]) continue;
+      configured = TryConfigureEncoderMft(activates[i], out_subtype, false);
+    }
+    for (UINT32 i = 0; i < count; ++i) {
+      if (activates[i]) activates[i]->Release();
     }
     CoTaskMemFree(activates);
     if (!configured) return false;
@@ -569,7 +637,7 @@ struct HwPipeline {
     }
 
     UINT32 clean_point = 0;
-    *is_keyframe =
+    bool clean =
         SUCCEEDED(out_data.pSample->GetUINT32(MFSampleExtension_CleanPoint,
                                               &clean_point)) &&
         clean_point != 0;
@@ -588,10 +656,34 @@ struct HwPipeline {
     if (mft_provides) {
       out_data.pSample->Release();
     }
-    return !out_bytes->empty();
+    if (!out_bytes->empty()) {
+      *is_keyframe =
+          clean || ContainsKeyframeNal(out_bytes->data(), out_bytes->size(), hevc);
+      return true;
+    }
+    return false;
   }
 
-  bool EncodeCurrentNv12(std::vector<uint8_t>* out_bytes, bool* is_keyframe) {
+  void DrainPendingOutputs(std::vector<EncodedFrame>* out_frames) {
+    if (!is_async || !event_gen) return;
+    for (int i = 0; i < 16; ++i) {
+      ComPtr<IMFMediaEvent> ev;
+      HRESULT ev_hr = event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
+      if (FAILED(ev_hr) || !ev) break;
+      MediaEventType met = MEUnknown;
+      ev->GetType(&met);
+      if (met == METransformNeedInput) {
+        ++pending_need_input;
+      } else if (met == METransformHaveOutput) {
+        EncodedFrame f;
+        if (PullEncodedOutput(&f.data, &f.is_keyframe)) {
+          out_frames->push_back(std::move(f));
+        }
+      }
+    }
+  }
+
+  bool EncodeCurrentNv12(std::vector<EncodedFrame>* out_frames) {
     ComPtr<IMFSample> sample;
     if (!BuildNv12Sample(&sample)) return false;
 
@@ -603,21 +695,23 @@ struct HwPipeline {
         input_fed = true;
       }
 
-      for (int iter = 0; iter < 16; ++iter) {
-        // After feeding input, if we see a second METransformNeedInput (common
-        // on Intel QSV / AMD AMF during pipeline priming), record it and return
-        // without blocking so the next frame can be fed immediately.
+      const auto deadline =
+          std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+      while (true) {
         ComPtr<IMFMediaEvent> ev;
-        const DWORD wait_flag = input_fed ? MF_EVENT_FLAG_NO_WAIT : 0;
-        HRESULT ev_hr = event_gen->GetEvent(wait_flag, &ev);
+        HRESULT ev_hr = event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
         if (ev_hr == MF_E_NO_EVENTS_AVAILABLE) {
-          if (iter < 4) {
-            Sleep(1);
-            continue;
+          if (input_fed && !out_frames->empty()) {
+            // Already produced fresh encoded frame(s); do not sleep.
+            break;
           }
-          return false;
+          if (std::chrono::steady_clock::now() >= deadline) {
+            break;
+          }
+          Sleep(1);
+          continue;
         }
-        if (FAILED(ev_hr) || !ev) return false;
+        if (FAILED(ev_hr) || !ev) break;
 
         MediaEventType met = MEUnknown;
         ev->GetType(&met);
@@ -627,19 +721,28 @@ struct HwPipeline {
             input_fed = true;
           } else {
             ++pending_need_input;
-            return false;
+            if (out_frames->empty()) {
+              // MFT is priming its pipeline and needs the next frame right away.
+              break;
+            }
           }
         } else if (met == METransformHaveOutput) {
-          if (PullEncodedOutput(out_bytes, is_keyframe)) {
-            return true;
+          EncodedFrame f;
+          if (PullEncodedOutput(&f.data, &f.is_keyframe)) {
+            out_frames->push_back(std::move(f));
           }
         }
       }
-      return false;
+      return !out_frames->empty();
     }
 
     if (FAILED(encoder->ProcessInput(0, sample.Get(), 0))) return false;
-    return PullEncodedOutput(out_bytes, is_keyframe);
+    EncodedFrame f;
+    if (PullEncodedOutput(&f.data, &f.is_keyframe)) {
+      out_frames->push_back(std::move(f));
+      return true;
+    }
+    return false;
   }
 };
 
@@ -732,7 +835,27 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
   int frames_in_window = 0;
   uint64_t bytes_in_window = 0;
   double encode_ms_sum = 0.0;
-  std::vector<uint8_t> encoded_buf;
+  std::vector<EncodedFrame> out_frames;
+  std::vector<uint8_t> tx_scratch;
+  tx_scratch.reserve(256 * 1024);
+
+  auto sendProducedFrames = [&](double enc_ms) -> bool {
+    for (const auto& f : out_frames) {
+      if (f.data.empty()) continue;
+      if (!SendFramePacket(client_sock, f.is_keyframe, f.data.data(),
+                           static_cast<uint32_t>(f.data.size()), &tx_scratch)) {
+        closesocket(client_sock);
+        client_sock = INVALID_SOCKET;
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        stats_.client_connected = false;
+        return false;
+      }
+      ++frames_in_window;
+      bytes_in_window += f.data.size();
+      encode_ms_sum += enc_ms;
+    }
+    return true;
+  };
 
   while (!stop_requested_.load() && listen_sock != INVALID_SOCKET) {
     // Wait for a client connection if none is connected.
@@ -747,10 +870,12 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
       int nodelay = 1;
       setsockopt(accepted, IPPROTO_TCP, TCP_NODELAY,
                  reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-      int sndbuf = 1024 * 1024;
+      // Keep kernel TCP send buffer tight (256 KB) to prevent multi-frame
+      // bufferbloat latency over Wi-Fi.
+      int sndbuf = 256 * 1024;
       setsockopt(accepted, SOL_SOCKET, SO_SNDBUF,
                  reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
-      DWORD send_timeout = 500;
+      DWORD send_timeout = 400;
       setsockopt(accepted, SOL_SOCKET, SO_SNDTIMEO,
                  reinterpret_cast<const char*>(&send_timeout),
                  sizeof(send_timeout));
@@ -824,14 +949,34 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
 
     bool converted = false;
     if (SUCCEEDED(acq_hr) && desktop_res) {
-      ComPtr<ID3D11Texture2D> bgra_tex;
-      if (SUCCEEDED(desktop_res.As(&bgra_tex)) && bgra_tex) {
-        converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
-        if (converted) have_initial_frame = true;
+      // Skip cursor-only metadata wakes after initial frame is sent to avoid
+      // re-encoding unchanged pixels and adding Wi-Fi queue latency.
+      const bool pixels_updated =
+          !have_initial_frame || frame_info.LastPresentTime.QuadPart != 0;
+      if (pixels_updated) {
+        ComPtr<ID3D11Texture2D> bgra_tex;
+        if (SUCCEEDED(desktop_res.As(&bgra_tex)) && bgra_tex) {
+          converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
+          if (converted) have_initial_frame = true;
+        }
       }
       pipeline.duplication->ReleaseFrame();
+      if (!pixels_updated) {
+        out_frames.clear();
+        pipeline.DrainPendingOutputs(&out_frames);
+        if (!out_frames.empty()) {
+          sendProducedFrames(0.0);
+        }
+        continue;
+      }
     } else if (acq_hr == DXGI_ERROR_WAIT_TIMEOUT) {
-      // No screen update; re-send nothing unless we haven't sent any frame yet.
+      // Drain any trailing encoded frame sitting in the async MFT so the final
+      // stroke frame is never stuck waiting for the next screen update.
+      out_frames.clear();
+      pipeline.DrainPendingOutputs(&out_frames);
+      if (!out_frames.empty()) {
+        if (!sendProducedFrames(0.0)) continue;
+      }
       if (!have_initial_frame) {
         continue;
       }
@@ -856,26 +1001,17 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
 
     if (!converted) continue;
 
-    encoded_buf.clear();
-    bool is_keyframe = false;
+    out_frames.clear();
     const auto enc_t0 = std::chrono::steady_clock::now();
-    const bool enc_ok = pipeline.EncodeCurrentNv12(&encoded_buf, &is_keyframe);
+    const bool enc_ok = pipeline.EncodeCurrentNv12(&out_frames);
     const auto enc_t1 = std::chrono::steady_clock::now();
     const double enc_ms =
         std::chrono::duration<double, std::milli>(enc_t1 - enc_t0).count();
 
-    if (enc_ok && !encoded_buf.empty()) {
-      if (!SendFramePacket(client_sock, is_keyframe, encoded_buf.data(),
-                           static_cast<uint32_t>(encoded_buf.size()))) {
-        closesocket(client_sock);
-        client_sock = INVALID_SOCKET;
-        std::lock_guard<std::mutex> lock(stats_mutex_);
-        stats_.client_connected = false;
+    if (enc_ok && !out_frames.empty()) {
+      if (!sendProducedFrames(enc_ms)) {
         continue;
       }
-      ++frames_in_window;
-      bytes_in_window += encoded_buf.size();
-      encode_ms_sum += enc_ms;
     }
 
     const auto now = std::chrono::steady_clock::now();

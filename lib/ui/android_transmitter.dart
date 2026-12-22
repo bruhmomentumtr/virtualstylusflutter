@@ -10,6 +10,8 @@ import '../core/network/udp_client.dart';
 import '../core/network/stylus_event.dart';
 import '../core/network/webrtc_signaler.dart';
 import '../core/network/stream_quality.dart';
+import '../core/network/ipv4_utils.dart';
+import '../core/network/lan_discovery.dart';
 
 class ShortcutItem {
   final String label;
@@ -55,9 +57,17 @@ class AndroidTransmitterScreen extends StatefulWidget {
 
 class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   final TextEditingController _ipController = TextEditingController();
+  final LanDiscoveryScanner _lanScanner = const LanDiscoveryScanner();
   UdpClient? _client;
   bool _isConnected = false;
   bool _isScanning = false;
+  bool _qrConnectLock = false;
+  MobileScannerController? _scannerController;
+
+  // LAN Discovery state
+  bool _isScanningLan = false;
+  bool _hasScannedLanOnce = false;
+  List<DiscoveredHost> _discoveredHosts = const [];
 
   bool _shortcutsOnLeft = true;
   List<ShortcutItem> _shortcuts = [
@@ -74,10 +84,13 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   // Video Streaming (Native MediaCodec HW primary, WebRTC fallback)
   static const MethodChannel _deviceChannel = MethodChannel('com.virtualstylus/device');
   bool _mirrorScreen = true;
+  bool _hostMirrorEnabled = true;
   bool _usingNativeHwStream = false;
   int? _nativeTextureId;
   int _nativeVideoWidth = 0;
   int _nativeVideoHeight = 0;
+  int _pcScreenWidth = 0;
+  int _pcScreenHeight = 0;
   int _tabletRefreshRate = 60;
   int? _pcRefreshRate;
   String? _connectedHostIp;
@@ -89,6 +102,31 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   WebRtcSignaler? _signaler;
   RTCPeerConnection? _peerConnection;
   final RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
+
+  bool get _isMirroringActive => _mirrorScreen && _hostMirrorEnabled;
+
+  String get _sessionModeTitle =>
+      _isMirroringActive ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu';
+
+  String get _sessionModeSubtitle {
+    if (!_isConnected) {
+      return _mirrorScreen
+          ? 'Görüntü aktarımı açık • Stylus + Ekran'
+          : 'Görüntü aktarımı kapalı • Yalnızca kalem/dokunma';
+    }
+    if (_isMirroringActive) {
+      return _usingNativeHwStream
+          ? 'Native Donanım Akışı (${_effectiveCodec.label})'
+          : 'WebRTC Akışı (${_effectiveCodec.label})';
+    }
+    if (!_mirrorScreen && !_hostMirrorEnabled) {
+      return 'Her iki tarafta görüntü aktarımı kapalı';
+    }
+    if (!_hostMirrorEnabled) {
+      return 'PC tarafında görüntü aktarımı kapalı';
+    }
+    return 'Tablet tarafında görüntü aktarımı kapalı';
+  }
 
   int get _effectiveMaxHz =>
       computeEffectiveMaxHz(_pcRefreshRate, _tabletRefreshRate);
@@ -156,7 +194,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
   Future<void> _startNativeVideo(int port) async {
     final hostIp = _connectedHostIp;
-    if (!_mirrorScreen || hostIp == null || hostIp.isEmpty) return;
+    if (!_isMirroringActive || hostIp == null || hostIp.isEmpty) return;
     try {
       final texId = await _deviceChannel.invokeMethod<int>('startNativeVideo', {
         'hostIp': hostIp,
@@ -260,7 +298,15 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     _signaler?.sendMessage({
       'type': 'tablet_codec_capabilities',
       'tabletHz': _tabletRefreshRate,
+      'mirrorEnabled': _mirrorScreen,
       'capabilities': serialized,
+    });
+  }
+
+  void _sendMirrorStateToPeer() {
+    _signaler?.sendMessage({
+      'type': 'mirror_state',
+      'enabled': _mirrorScreen,
     });
   }
 
@@ -269,6 +315,10 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
     final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
+    final savedIp = prefs.getString('lastHostIp');
+    if (savedIp != null && isValidIpv4(savedIp) && _ipController.text.isEmpty) {
+      _ipController.text = savedIp;
+    }
     setState(() {
       _shortcutsOnLeft = prefs.getBool('shortcutsOnLeft') ?? true;
       _mirrorScreen = prefs.getBool('mirrorScreen') ?? true;
@@ -298,6 +348,27 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     await prefs.setInt('manualMaxMbps', _manualSettings.maxMbps);
     final encoded = jsonEncode(_shortcuts.map((e) => e.toMap()).toList());
     await prefs.setString('shortcuts', encoded);
+  }
+
+  Future<void> _toggleMirrorScreen(bool val) async {
+    setState(() {
+      _mirrorScreen = val;
+    });
+    await _savePrefs();
+    if (_isConnected) {
+      if (!val) {
+        await _stopVideoOnly();
+      }
+      _sendMirrorStateToPeer();
+    }
+  }
+
+  Future<void> _stopVideoOnly() async {
+    await _stopNativeVideo();
+    await _peerConnection?.close();
+    _peerConnection = null;
+    _remoteRenderer.srcObject = null;
+    if (mounted) setState(() {});
   }
 
   void _setVideoCodec(VideoCodecPreference codec, {bool notifyPeer = true}) {
@@ -333,34 +404,138 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     }
   }
 
+  void _openQrScanner() {
+    _disposeQrController();
+    _qrConnectLock = false;
+    _scannerController = MobileScannerController(
+      detectionSpeed: DetectionSpeed.noDuplicates,
+      formats: const [BarcodeFormat.qrCode],
+    );
+    setState(() {
+      _isScanning = true;
+    });
+  }
+
+  void _disposeQrController() {
+    final ctrl = _scannerController;
+    _scannerController = null;
+    ctrl?.dispose();
+  }
+
+  void _closeQrScanner() {
+    final ctrl = _scannerController;
+    _scannerController = null;
+    if (mounted) {
+      setState(() {
+        _isScanning = false;
+      });
+    }
+    if (ctrl != null) {
+      ctrl.stop().catchError((_) {}).whenComplete(ctrl.dispose);
+    }
+  }
+
+  void _handleQrDetect(BarcodeCapture capture) {
+    if (_qrConnectLock) return;
+    for (final barcode in capture.barcodes) {
+      final ip = extractIpv4FromQr(barcode.rawValue);
+      if (ip != null) {
+        _qrConnectLock = true;
+        final ctrl = _scannerController;
+        _scannerController = null;
+        _ipController.text = ip;
+        if (mounted) {
+          setState(() {
+            _isScanning = false;
+          });
+        }
+        if (ctrl != null) {
+          ctrl.stop().catchError((_) {}).whenComplete(ctrl.dispose);
+        }
+        _connect(ip);
+        return;
+      }
+    }
+  }
+
+  Future<void> _scanLan() async {
+    if (_isScanningLan) return;
+    setState(() {
+      _isScanningLan = true;
+      _hasScannedLanOnce = true;
+      _discoveredHosts = const [];
+    });
+
+    final results = await _lanScanner.scan(
+      onHostFound: (host) {
+        if (!mounted) return;
+        setState(() {
+          final updated = Map<String, DiscoveredHost>.fromEntries(
+            _discoveredHosts.map((h) => MapEntry(h.ip, h)),
+          );
+          updated[host.ip] = host;
+          _discoveredHosts = updated.values.toList()
+            ..sort((a, b) => a.hostName.toLowerCase().compareTo(b.hostName.toLowerCase()));
+        });
+      },
+    );
+
+    if (mounted) {
+      setState(() {
+        _discoveredHosts = results;
+        _isScanningLan = false;
+      });
+    }
+  }
+
   void _connect([String? ipAddr]) async {
-    final ip = ipAddr ?? _ipController.text.trim();
-    if (ip.isEmpty) return;
+    final ip = (ipAddr ?? _ipController.text).trim();
+    if (!isValidIpv4(ip)) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Lütfen geçerli bir IPv4 adresi girin (örn: 192.168.1.100)'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+
+    _disposeQrController();
+    _ipController.text = ip;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('lastHostIp', ip);
 
     _activeTouchSlots.clear();
     _touchSequence = 0;
     _connectedHostIp = ip;
+    _hostMirrorEnabled = true;
 
     // Connect UDP for Stylus Data
     _client?.dispose();
-    _client = UdpClient(targetIp: ip);
+    _client = UdpClient(targetIp: ip, port: VirtualStylusPorts.stylusUdp);
     await _client?.connect();
 
-    setState(() {
-      _isConnected = true;
-      _isScanning = false;
-    });
+    if (mounted) {
+      setState(() {
+        _isConnected = true;
+        _isScanning = false;
+      });
+    }
 
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
 
-    // Connect TCP for Handshake and WebRTC
+    // Connect TCP for Control/Mode Sync and WebRTC Signaling
     _startWebRtcSignaling(ip);
   }
 
   Future<void> _startWebRtcSignaling(String targetIp) async {
+    _signaler?.stop();
     _signaler = WebRtcSignaler(
-      port: 4001,
+      port: VirtualStylusPorts.controlTcp,
       onConnect: (_) {
+        _sendMirrorStateToPeer();
         _signaler?.sendMessage({
           'type': 'quality_mode',
           'mode': _qualityMode.name,
@@ -379,6 +554,21 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
   void _handleSignalingMessage(Map<String, dynamic> message) async {
     final type = message['type'];
+
+    if (type == 'mirror_state') {
+      final enabled = message['enabled'] == true;
+      if (mounted) {
+        setState(() {
+          _hostMirrorEnabled = enabled;
+        });
+      } else {
+        _hostMirrorEnabled = enabled;
+      }
+      if (!enabled) {
+        await _stopVideoOnly();
+      }
+      return;
+    }
 
     if (type == 'quality_mode') {
       final mode = streamQualityModeFromName(message['mode'] as String?);
@@ -402,11 +592,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     if (type == 'stream_mode') {
       final mode = message['mode'] as String?;
       if (mode == 'native_hw') {
-        final port = (message['port'] as num?)?.toInt() ?? 4002;
+        if (!_isMirroringActive) return;
+        final port = (message['port'] as num?)?.toInt() ?? VirtualStylusPorts.hwVideoTcp;
         await _peerConnection?.close();
         _peerConnection = null;
         _remoteRenderer.srcObject = null;
         await _startNativeVideo(port);
+      } else if (mode == 'stylus_only') {
+        await _stopVideoOnly();
       } else {
         await _stopNativeVideo();
       }
@@ -427,19 +620,33 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       }
       final pcCodec = message['codec'] as String?;
       final pcHz = (message['pcHz'] as num?)?.toInt();
+      final pcW = (message['pcWidth'] as num?)?.toInt();
+      final pcH = (message['pcHeight'] as num?)?.toInt();
+      final hostMirror = message['mirrorEnabled'];
       setState(() {
         _pcCodecCapabilities = parsed;
         if (pcHz != null && pcHz >= 30) {
           _pcRefreshRate = pcHz.clamp(30, kMaxSupportedFps);
         }
+        if (pcW != null && pcW > 0 && pcH != null && pcH > 0) {
+          _pcScreenWidth = pcW;
+          _pcScreenHeight = pcH;
+        }
+        if (hostMirror is bool) {
+          _hostMirrorEnabled = hostMirror;
+        }
         if (pcCodec != null) {
           _videoCodec = videoCodecPreferenceFromName(pcCodec);
         }
       });
+      if (hostMirror == false) {
+        await _stopVideoOnly();
+      }
       return;
     }
 
     if (type == 'offer') {
+      if (!_isMirroringActive) return;
       if (_peerConnection != null) {
         await _peerConnection!.close();
         _peerConnection = null;
@@ -464,14 +671,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       };
 
       _peerConnection!.onAddStream = (stream) {
-        if (_mirrorScreen) {
+        if (_isMirroringActive) {
           _remoteRenderer.srcObject = stream;
           setState(() {}); // trigger rebuild to show video
         }
       };
 
       _peerConnection!.onTrack = (event) {
-        if (_mirrorScreen && event.track.kind == 'video') {
+        if (_isMirroringActive && event.track.kind == 'video') {
           _remoteRenderer.srcObject = event.streams[0];
           setState(() {});
         }
@@ -544,6 +751,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     _closeWebRtc();
     setState(() {
       _isConnected = false;
+      _hostMirrorEnabled = true;
     });
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
@@ -562,6 +770,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         _remoteRenderer.value.height > 0) {
       videoWidth = _remoteRenderer.value.width.toDouble();
       videoHeight = _remoteRenderer.value.height.toDouble();
+    } else if (_pcScreenWidth > 0 && _pcScreenHeight > 0) {
+      videoWidth = _pcScreenWidth.toDouble();
+      videoHeight = _pcScreenHeight.toDouble();
     }
 
     final screenWidth = constraints.maxWidth;
@@ -1077,6 +1288,12 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   Widget _buildCanvas() {
+    final hasNativeVideo = _isMirroringActive &&
+        _usingNativeHwStream &&
+        _nativeTextureId != null;
+    final hasWebRtcVideo =
+        _isMirroringActive && _remoteRenderer.srcObject != null;
+
     return Expanded(
       flex: 92,
       child: Container(
@@ -1085,9 +1302,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
           builder: (context, constraints) {
             return Stack(
               children: [
-                if (_mirrorScreen &&
-                    _usingNativeHwStream &&
-                    _nativeTextureId != null)
+                if (hasNativeVideo)
                   Positioned.fill(
                     child: Center(
                       child: AspectRatio(
@@ -1102,12 +1317,71 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                       ),
                     ),
                   )
-                else if (_mirrorScreen && _remoteRenderer.srcObject != null)
+                else if (hasWebRtcVideo)
                   Positioned.fill(
                     child: RTCVideoView(
                       _remoteRenderer,
                       objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitContain,
                       filterQuality: FilterQuality.low,
+                    ),
+                  )
+                else
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 18,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withOpacity(0.04),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: (_isMirroringActive
+                                      ? Colors.blueAccent
+                                      : Colors.amberAccent)
+                                  .withOpacity(0.28),
+                            ),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                _isMirroringActive
+                                    ? Icons.cast_connected
+                                    : Icons.draw_outlined,
+                                size: 42,
+                                color: _isMirroringActive
+                                    ? Colors.blueAccent.withOpacity(0.8)
+                                    : Colors.amberAccent.withOpacity(0.85),
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                _sessionModeTitle,
+                                style: TextStyle(
+                                  color: _isMirroringActive
+                                      ? Colors.white70
+                                      : Colors.amberAccent,
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                _isMirroringActive
+                                    ? 'PC ekran görüntüsü bekleniyor...'
+                                    : '$_sessionModeSubtitle • Kalem ve dokunmatik aktif',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 Positioned.fill(
@@ -1151,6 +1425,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   Widget _buildSidebar() {
+    final activeMirror = _isMirroringActive;
+    final modeColor = activeMirror ? Colors.greenAccent : Colors.amberAccent;
+
     return Expanded(
       flex: 8,
       child: ClipRRect(
@@ -1170,9 +1447,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                 IconButton(
                   icon: const Icon(Icons.close, color: Colors.redAccent, size: 28),
                   onPressed: _disconnect,
-                  tooltip: 'Disconnect',
+                  tooltip: 'Bağlantıyı Kes',
                 ),
-                Divider(color: Colors.white.withOpacity(0.1), height: 30),
+                Divider(color: Colors.white.withOpacity(0.1), height: 24),
                 Expanded(
                   child: ListView.builder(
                     itemCount: _shortcuts.length,
@@ -1193,7 +1470,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                             },
                             borderRadius: BorderRadius.circular(12),
                             child: Tooltip(
-                              message: "Tap to send • Hold to delete",
+                              message: "Dokun: gönder • Basılı tut: sil",
                               child: Container(
                                 decoration: BoxDecoration(
                                   color: Colors.white.withOpacity(0.1),
@@ -1222,8 +1499,53 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                     },
                   ),
                 ),
-                Divider(color: Colors.white.withOpacity(0.1), height: 20),
-                if (_mirrorScreen) ...[
+                Divider(color: Colors.white.withOpacity(0.1), height: 18),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4.0),
+                  child: Material(
+                    color: Colors.transparent,
+                    borderRadius: BorderRadius.circular(12),
+                    child: InkWell(
+                      onTap: () => _toggleMirrorScreen(!_mirrorScreen),
+                      borderRadius: BorderRadius.circular(12),
+                      child: Tooltip(
+                        message: '$_sessionModeTitle ($_sessionModeSubtitle)',
+                        child: Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                          decoration: BoxDecoration(
+                            color: modeColor.withOpacity(0.15),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(color: modeColor.withOpacity(0.4)),
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                activeMirror ? Icons.cast_connected : Icons.edit_outlined,
+                                color: modeColor,
+                                size: 18,
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                activeMirror ? 'Ekran' : 'Stylus',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: modeColor,
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                if (activeMirror) ...[
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 4.0),
                     child: Material(
@@ -1234,7 +1556,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                         borderRadius: BorderRadius.circular(12),
                         child: Tooltip(
                           message:
-                              'Stream: ${_activeQualityConfig.label} (${_activeQualityConfig.description})',
+                              'Yayın: ${_activeQualityConfig.label} (${_activeQualityConfig.description})',
                           child: Container(
                             width: double.infinity,
                             padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
@@ -1278,7 +1600,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                 IconButton(
                   icon: const Icon(Icons.add_circle, color: Colors.blueAccent, size: 32),
                   onPressed: _addNewShortcut,
-                  tooltip: 'Add Shortcut',
+                  tooltip: 'Kısayol Ekle',
                 ),
                 const SizedBox(height: 10),
                 IconButton(
@@ -1299,8 +1621,174 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     );
   }
 
+  Widget _buildModeBadge() {
+    final accent = _mirrorScreen ? Colors.blueAccent : Colors.amberAccent;
+    return Container(
+      width: 350,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      decoration: BoxDecoration(
+        color: accent.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: accent.withOpacity(0.35)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            _mirrorScreen ? Icons.cast_connected : Icons.edit_outlined,
+            color: accent,
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _mirrorScreen ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu',
+                  style: TextStyle(
+                    color: accent,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                Text(
+                  _sessionModeSubtitle,
+                  style: const TextStyle(color: Colors.white60, fontSize: 11),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLanScannerSection() {
+    return SizedBox(
+      width: 350,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.white.withOpacity(0.03),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Colors.white.withOpacity(0.08)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.radar, color: Colors.blueAccent, size: 18),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Yerel Ağ Tarayıcı (LAN)',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _isScanningLan ? null : _scanLan,
+                  icon: _isScanningLan
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.search, size: 16),
+                  label: Text(_isScanningLan ? 'Taranıyor...' : 'Ağı Tara'),
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.lightBlueAccent,
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ),
+              ],
+            ),
+            if (_discoveredHosts.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              ..._discoveredHosts.map((host) {
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: InkWell(
+                    onTap: () => _connect(host.ip),
+                    borderRadius: BorderRadius.circular(12),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.blueAccent.withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: Colors.blueAccent.withOpacity(0.35),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            host.mirrorEnabled
+                                ? Icons.desktop_windows
+                                : Icons.edit_outlined,
+                            color: host.mirrorEnabled
+                                ? Colors.lightBlueAccent
+                                : Colors.amberAccent,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  host.hostName,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                Text(
+                                  '${host.ip} • ${host.mirrorEnabled ? 'Stylus + Görüntü' : 'Yalnızca Stylus'}',
+                                  style: const TextStyle(
+                                    color: Colors.white60,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const Icon(
+                            Icons.arrow_forward_ios,
+                            size: 14,
+                            color: Colors.white54,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            ] else if (_hasScannedLanOnce && !_isScanningLan) ...[
+              const SizedBox(height: 6),
+              const Text(
+                'Ağda açık VirtualStylus PC bulunamadı. Aynı Wi-Fi ağında olduğundan ve UDP 4003 portunun izinli olduğundan emin olun.',
+                style: TextStyle(color: Colors.white38, fontSize: 11),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    _disposeQrController();
     _client?.dispose();
     _ipController.dispose();
     _remoteRenderer.dispose();
@@ -1325,36 +1813,73 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
     if (_isScanning) {
       return Scaffold(
+        backgroundColor: Colors.black,
         body: Stack(
           children: [
             MobileScanner(
-              onDetect: (capture) {
-                final List<Barcode> barcodes = capture.barcodes;
-                if (barcodes.isNotEmpty && barcodes.first.rawValue != null) {
-                  final ip = barcodes.first.rawValue!;
-                  _ipController.text = ip;
-                  _connect(ip);
-                }
-              },
+              controller: _scannerController,
+              onDetect: _handleQrDetect,
             ),
-            Positioned(
-              top: 40,
-              right: 20,
-              child: IconButton(
-                icon: const Icon(Icons.close, color: Colors.white, size: 32),
-                onPressed: () => setState(() => _isScanning = false),
+            Center(
+              child: Container(
+                width: 240,
+                height: 240,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.blueAccent, width: 3),
+                ),
               ),
             ),
-            const Center(
-              child: Text(
-                'Scan QR Code on PC Screen',
-                style: TextStyle(color: Colors.white, fontSize: 24, backgroundColor: Colors.black54),
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    CircleAvatar(
+                      backgroundColor: Colors.black54,
+                      child: IconButton(
+                        icon: const Icon(Icons.flash_on, color: Colors.white),
+                        onPressed: () => _scannerController?.toggleTorch(),
+                        tooltip: 'Flaş',
+                      ),
+                    ),
+                    CircleAvatar(
+                      backgroundColor: Colors.black54,
+                      child: IconButton(
+                        icon: const Icon(Icons.close, color: Colors.white, size: 28),
+                        onPressed: _closeQrScanner,
+                        tooltip: 'Kapat',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            Positioned(
+              left: 24,
+              right: 24,
+              bottom: 48,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.7),
+                  borderRadius: BorderRadius.circular(14),
+                ),
+                child: const Text(
+                  'PC ekranındaki QR kodu okutun — geçerli IPv4 algılandığında anında bağlanacaktır',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
+                ),
               ),
             ),
           ],
         ),
       );
     }
+
+    final currentIp = _ipController.text.trim();
+    final ipValid = isValidIpv4(currentIp);
 
     return Scaffold(
       body: Container(
@@ -1367,187 +1892,255 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         ),
         child: Center(
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(32.0),
-            child: _buildGlassCard(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(16),
-                    decoration: BoxDecoration(
-                      color: Colors.blueAccent.withOpacity(0.1),
-                      shape: BoxShape.circle,
-                    ),
-                    child: const Icon(Icons.edit, size: 64, color: Colors.blueAccent),
-                  ),
-                  const SizedBox(height: 24),
-                  const Text(
-                    'VirtualStylus',
-                    style: TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.w800, letterSpacing: 1.2),
-                  ),
-                  const SizedBox(height: 40),
-                  SizedBox(
-                    width: 350,
-                    child: TextField(
-                      controller: _ipController,
-                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                      style: const TextStyle(color: Colors.white, fontSize: 24, letterSpacing: 2),
-                      textAlign: TextAlign.center,
-                      decoration: InputDecoration(
-                        hintText: 'Enter PC IP Address',
-                        hintStyle: TextStyle(color: Colors.white.withOpacity(0.3), letterSpacing: 0),
-                        filled: true,
-                        fillColor: Colors.black.withOpacity(0.4),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: Colors.white.withOpacity(0.1)),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: Colors.white.withOpacity(0.1)),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: const BorderSide(color: Colors.blueAccent),
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 32),
-                  SizedBox(
-                    width: 350,
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.white.withOpacity(0.03),
-                        borderRadius: BorderRadius.circular(16),
-                        border: Border.all(color: Colors.white.withOpacity(0.05)),
-                      ),
-                      child: SwitchListTile(
-                        title: const Text('Mirror PC Screen', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
-                        subtitle: const Text('WebRTC Video Stream', style: TextStyle(color: Colors.white54, fontSize: 12)),
-                        value: _mirrorScreen,
-                        activeColor: Colors.blueAccent,
-                        activeTrackColor: Colors.blueAccent.withOpacity(0.3),
-                        inactiveThumbColor: Colors.white54,
-                        inactiveTrackColor: Colors.black45,
-                        onChanged: (val) {
-                          setState(() => _mirrorScreen = val);
-                          _savePrefs();
-                        },
-                      ),
-                    ),
-                  ),
-                  if (_mirrorScreen) ...[
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: 350,
-                      child: Container(
-                        padding: const EdgeInsets.all(6),
+            padding: const EdgeInsets.all(24.0),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildGlassCard(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(14),
                         decoration: BoxDecoration(
-                          color: Colors.white.withOpacity(0.03),
-                          borderRadius: BorderRadius.circular(16),
-                          border: Border.all(color: Colors.white.withOpacity(0.05)),
+                          color: Colors.blueAccent.withOpacity(0.1),
+                          shape: BoxShape.circle,
                         ),
-                        child: Column(
-                          children: [
-                            Row(
-                              children: StreamQualityMode.values.map((mode) {
-                                final selected = _qualityMode == mode;
-                                return Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 2),
-                                    child: InkWell(
-                                      onTap: () => _setQualityMode(mode, notifyPeer: false),
-                                      borderRadius: BorderRadius.circular(12),
-                                      child: AnimatedContainer(
-                                        duration: const Duration(milliseconds: 160),
-                                        padding: const EdgeInsets.symmetric(vertical: 10),
-                                        decoration: BoxDecoration(
-                                          color: selected ? Colors.blueAccent : Colors.transparent,
+                        child: const Icon(Icons.edit, size: 52, color: Colors.blueAccent),
+                      ),
+                      const SizedBox(height: 16),
+                      const Text(
+                        'VirtualStylus',
+                        style: TextStyle(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w800, letterSpacing: 1.2),
+                      ),
+                      const SizedBox(height: 14),
+                      _buildModeBadge(),
+                      const SizedBox(height: 24),
+                      SizedBox(
+                        width: 350,
+                        child: TextField(
+                          controller: _ipController,
+                          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                          inputFormatters: [Ipv4TextInputFormatter()],
+                          maxLength: 15,
+                          onChanged: (_) => setState(() {}),
+                          onSubmitted: (_) {
+                            if (isValidIpv4(_ipController.text)) {
+                              _connect();
+                            }
+                          },
+                          style: const TextStyle(color: Colors.white, fontSize: 22, letterSpacing: 1.5),
+                          textAlign: TextAlign.center,
+                          decoration: InputDecoration(
+                            counterText: '',
+                            hintText: '192.168.1.100',
+                            hintStyle: TextStyle(color: Colors.white.withOpacity(0.3), letterSpacing: 1),
+                            helperText: currentIp.isEmpty
+                                ? 'IPv4 formatında girin (sadece rakam ve nokta)'
+                                : (ipValid
+                                    ? 'Geçerli IPv4 adresi'
+                                    : 'Eksik IPv4 adresi (örn: 192.168.1.100)'),
+                            helperStyle: TextStyle(
+                              color: currentIp.isEmpty
+                                  ? Colors.white38
+                                  : (ipValid ? Colors.greenAccent : Colors.amberAccent),
+                              fontSize: 11,
+                            ),
+                            suffixIcon: currentIp.isEmpty
+                                ? null
+                                : Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (ipValid)
+                                        const Icon(Icons.check_circle, color: Colors.greenAccent, size: 20),
+                                      IconButton(
+                                        icon: const Icon(Icons.clear, color: Colors.white54, size: 18),
+                                        onPressed: () {
+                                          _ipController.clear();
+                                          setState(() {});
+                                        },
+                                      ),
+                                    ],
+                                  ),
+                            filled: true,
+                            fillColor: Colors.black.withOpacity(0.4),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide(color: Colors.white.withOpacity(0.1)),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide(
+                                color: ipValid
+                                    ? Colors.greenAccent.withOpacity(0.5)
+                                    : Colors.white.withOpacity(0.12),
+                              ),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide(
+                                color: ipValid ? Colors.greenAccent : Colors.blueAccent,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      _buildLanScannerSection(),
+                      const SizedBox(height: 20),
+                      SizedBox(
+                        width: 350,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withOpacity(0.03),
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(color: Colors.white.withOpacity(0.05)),
+                          ),
+                          child: SwitchListTile(
+                            title: const Text('Ekran Görüntü Aktarımı', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
+                            subtitle: Text(
+                              _mirrorScreen ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu',
+                              style: const TextStyle(color: Colors.white54, fontSize: 12),
+                            ),
+                            value: _mirrorScreen,
+                            activeColor: Colors.blueAccent,
+                            activeTrackColor: Colors.blueAccent.withOpacity(0.3),
+                            inactiveThumbColor: Colors.white54,
+                            inactiveTrackColor: Colors.black45,
+                            onChanged: _toggleMirrorScreen,
+                          ),
+                        ),
+                      ),
+                      if (_mirrorScreen) ...[
+                        const SizedBox(height: 16),
+                        SizedBox(
+                          width: 350,
+                          child: Container(
+                            padding: const EdgeInsets.all(6),
+                            decoration: BoxDecoration(
+                              color: Colors.white.withOpacity(0.03),
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: Colors.white.withOpacity(0.05)),
+                            ),
+                            child: Column(
+                              children: [
+                                Row(
+                                  children: StreamQualityMode.values.map((mode) {
+                                    final selected = _qualityMode == mode;
+                                    return Expanded(
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(horizontal: 2),
+                                        child: InkWell(
+                                          onTap: () => _setQualityMode(mode, notifyPeer: false),
                                           borderRadius: BorderRadius.circular(12),
-                                        ),
-                                        child: Text(
-                                          mode.config.label,
-                                          textAlign: TextAlign.center,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            color: selected ? Colors.white : Colors.white60,
-                                            fontSize: 12,
-                                            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                                          child: AnimatedContainer(
+                                            duration: const Duration(milliseconds: 160),
+                                            padding: const EdgeInsets.symmetric(vertical: 10),
+                                            decoration: BoxDecoration(
+                                              color: selected ? Colors.blueAccent : Colors.transparent,
+                                              borderRadius: BorderRadius.circular(12),
+                                            ),
+                                            child: Text(
+                                              mode.config.label,
+                                              textAlign: TextAlign.center,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: selected ? Colors.white : Colors.white60,
+                                                fontSize: 12,
+                                                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                                              ),
+                                            ),
                                           ),
                                         ),
                                       ),
+                                    );
+                                  }).toList(),
+                                ),
+                                const SizedBox(height: 6),
+                                Text(
+                                  _activeQualityConfig.description,
+                                  style: const TextStyle(color: Colors.white38, fontSize: 11),
+                                ),
+                                if (_qualityMode == StreamQualityMode.manual) ...[
+                                  const SizedBox(height: 12),
+                                  Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                    child: _buildManualControls(
+                                      current: _manualSettings,
+                                      onChanged: (updated) => _setQualityMode(
+                                        StreamQualityMode.manual,
+                                        manual: updated,
+                                        notifyPeer: false,
+                                      ),
                                     ),
                                   ),
-                                );
-                              }).toList(),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              _activeQualityConfig.description,
-                              style: const TextStyle(color: Colors.white38, fontSize: 11),
-                            ),
-                            if (_qualityMode == StreamQualityMode.manual) ...[
-                              const SizedBox(height: 12),
-                              Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                child: _buildManualControls(
-                                  current: _manualSettings,
-                                  onChanged: (updated) => _setQualityMode(
-                                    StreamQualityMode.manual,
-                                    manual: updated,
-                                    notifyPeer: false,
+                                ],
+                                const SizedBox(height: 10),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  child: _buildCodecSelector(
+                                    selectedCodec: _videoCodec,
+                                    onSelected: (codec) => _setVideoCodec(codec, notifyPeer: false),
                                   ),
                                 ),
-                              ),
-                            ],
-                            const SizedBox(height: 10),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              child: _buildCodecSelector(
-                                selectedCodec: _videoCodec,
-                                onSelected: (codec) => _setVideoCodec(codec, notifyPeer: false),
-                              ),
+                              ],
                             ),
-                          ],
+                          ),
                         ),
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 40),
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      ElevatedButton.icon(
-                        onPressed: _connect,
-                        icon: const Icon(Icons.wifi, color: Colors.white),
-                        label: const Text('Connect', style: TextStyle(fontSize: 18, color: Colors.white, fontWeight: FontWeight.bold)),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.blueAccent,
-                          padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 20),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                          elevation: 10,
-                          shadowColor: Colors.blueAccent.withOpacity(0.5),
-                        ),
-                      ),
-                      const SizedBox(width: 16),
-                      ElevatedButton.icon(
-                        onPressed: () => setState(() => _isScanning = true),
-                        icon: const Icon(Icons.qr_code_scanner, color: Colors.white),
-                        label: const Text('Scan QR', style: TextStyle(fontSize: 18, color: Colors.white)),
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.white.withOpacity(0.1),
-                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                          elevation: 0,
-                        ),
+                      ],
+                      const SizedBox(height: 28),
+                      Wrap(
+                        spacing: 12,
+                        runSpacing: 12,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          ElevatedButton.icon(
+                            onPressed: ipValid ? () => _connect() : null,
+                            icon: const Icon(Icons.wifi, color: Colors.white),
+                            label: const Text('Bağlan', style: TextStyle(fontSize: 17, color: Colors.white, fontWeight: FontWeight.bold)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.blueAccent,
+                              disabledBackgroundColor: Colors.white12,
+                              padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 18),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                              elevation: ipValid ? 10 : 0,
+                              shadowColor: Colors.blueAccent.withOpacity(0.5),
+                            ),
+                          ),
+                          ElevatedButton.icon(
+                            onPressed: _openQrScanner,
+                            icon: const Icon(Icons.qr_code_scanner, color: Colors.white),
+                            label: const Text('QR Tara', style: TextStyle(fontSize: 17, color: Colors.white)),
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.white.withOpacity(0.1),
+                              padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 18),
+                              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                              elevation: 0,
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
-                ],
-              ),
+                ),
+                const SizedBox(height: 20),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.28),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.white.withOpacity(0.06)),
+                  ),
+                  child: const Text(
+                    'Aktif Portlar: ${VirtualStylusPorts.footerLabel}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white54, fontSize: 11, letterSpacing: 0.3),
+                  ),
+                ),
+              ],
             ),
           ),
         ),

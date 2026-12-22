@@ -1,6 +1,8 @@
 package com.example.virtualstylus
 
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
@@ -26,6 +28,7 @@ class HardwareVideoPlayer(
     private val running = AtomicBoolean(false)
     @Volatile private var activeSocket: Socket? = null
     @Volatile private var activeCodec: MediaCodec? = null
+    @Volatile private var awaitingKeyframe: Boolean = true
 
     private val currentWidth = AtomicInteger(0)
     private val currentHeight = AtomicInteger(0)
@@ -82,6 +85,75 @@ class HardwareVideoPlayer(
         }
     }
 
+    private fun createPreferredDecoder(mime: String): MediaCodec {
+        try {
+            val codecList = MediaCodecList(MediaCodecList.ALL_CODECS)
+            var bestLowLatencyHw: String? = null
+            var bestHw: String? = null
+
+            for (info in codecList.codecInfos) {
+                if (info.isEncoder) continue
+                val supportsMime = info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+                if (!supportsMime) continue
+
+                val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    info.isHardwareAccelerated
+                } else {
+                    val lower = info.name.lowercase()
+                    !lower.startsWith("omx.google.") &&
+                        !lower.startsWith("c2.android.") &&
+                        !lower.contains(".sw.")
+                }
+                if (!isHw) continue
+
+                if (bestHw == null) {
+                    bestHw = info.name
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val caps = info.getCapabilitiesForType(mime)
+                        if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) {
+                            bestLowLatencyHw = info.name
+                            break
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+
+            val chosen = bestLowLatencyHw ?: bestHw
+            if (chosen != null) {
+                return MediaCodec.createByCodecName(chosen)
+            }
+        } catch (_: Exception) {}
+        return MediaCodec.createDecoderByType(mime)
+    }
+
+    private fun buildDecoderFormat(
+        mime: String,
+        width: Int,
+        height: Int,
+        fps: Int,
+        aggressiveLowLatency: Boolean
+    ): MediaFormat {
+        val format = MediaFormat.createVideoFormat(mime, width, height)
+        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        format.setInteger(
+            MediaFormat.KEY_OPERATING_RATE,
+            if (aggressiveLowLatency) Short.MAX_VALUE.toInt() else fps
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        if (aggressiveLowLatency) {
+            // Vendor-specific low-latency decoder flags (Qualcomm, MediaTek, Exynos, Kirin).
+            format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
+            format.setInteger("vendor.low-latency.enable", 1)
+            format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+            format.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+        }
+        return format
+    }
+
     private fun configureCodec(isHevc: Boolean, width: Int, height: Int, fps: Int): MediaCodec? {
         releaseCodec()
         val outSurface = surface ?: return null
@@ -91,18 +163,22 @@ class HardwareVideoPlayer(
         val clampedFps = fps.coerceIn(15, 240)
         configuredFps.set(clampedFps)
         currentCodecName = if (isHevc) "H265" else "H264"
+        awaitingKeyframe = true
         mainHandler.post { onDimensionsChanged(width, height) }
 
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        val codec = MediaCodec.createDecoderByType(mime)
+        var codec = createPreferredDecoder(mime)
         currentDecoderName = codec.name
-        val format = MediaFormat.createVideoFormat(mime, width, height)
-        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        format.setInteger(MediaFormat.KEY_OPERATING_RATE, clampedFps)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        try {
+            val fastFormat = buildDecoderFormat(mime, width, height, clampedFps, true)
+            codec.configure(fastFormat, outSurface, null, 0)
+        } catch (_: Exception) {
+            try { codec.release() } catch (_: Exception) {}
+            codec = MediaCodec.createDecoderByType(mime)
+            currentDecoderName = codec.name
+            val safeFormat = buildDecoderFormat(mime, width, height, clampedFps, false)
+            codec.configure(safeFormat, outSurface, null, 0)
         }
-        codec.configure(format, outSurface, null, 0)
         codec.start()
         activeCodec = codec
 
@@ -122,10 +198,20 @@ class HardwareVideoPlayer(
         var windowStart = System.nanoTime()
         while (running.get() && activeCodec === codec) {
             try {
-                val outIndex = codec.dequeueOutputBuffer(info, 10_000)
-                if (outIndex >= 0) {
-                    // Render immediately to SurfaceTexture with zero playout delay.
-                    codec.releaseOutputBuffer(outIndex, true)
+                var latestIndex = codec.dequeueOutputBuffer(info, 10_000)
+                if (latestIndex >= 0) {
+                    // If multiple frames are already decoded, drop stale older
+                    // frames and render only the newest frame for minimum latency.
+                    while (running.get() && activeCodec === codec) {
+                        val nextIndex = codec.dequeueOutputBuffer(info, 0)
+                        if (nextIndex >= 0) {
+                            codec.releaseOutputBuffer(latestIndex, false)
+                            latestIndex = nextIndex
+                        } else {
+                            break
+                        }
+                    }
+                    codec.releaseOutputBuffer(latestIndex, true)
                     frameCount++
                     val now = System.nanoTime()
                     val elapsedSec = (now - windowStart) / 1_000_000_000.0
@@ -162,11 +248,12 @@ class HardwareVideoPlayer(
             try {
                 socket = Socket()
                 socket.tcpNoDelay = true
-                socket.receiveBufferSize = 1024 * 1024
+                // Tight 256 KB receive buffer prevents TCP queue bloat over Wi-Fi.
+                socket.receiveBufferSize = 256 * 1024
                 socket.connect(InetSocketAddress(hostIp, port), 3000)
                 activeSocket = socket
 
-                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 131072))
+                val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 32768))
                 var payloadBuf = ByteArray(512 * 1024)
 
                 while (running.get()) {
@@ -188,8 +275,19 @@ class HardwareVideoPlayer(
                         }
                         input.readFully(payloadBuf, 0, size)
 
+                        val isKeyframe = (flags and 1) != 0
+                        if (awaitingKeyframe) {
+                            if (!isKeyframe) continue
+                            awaitingKeyframe = false
+                        }
+
                         val codec = activeCodec ?: continue
-                        val inIndex = codec.dequeueInputBuffer(10_000)
+                        val maxRetries = if (isKeyframe) 5 else 2
+                        var inIndex = -1
+                        for (attempt in 0 until maxRetries) {
+                            inIndex = codec.dequeueInputBuffer(10_000)
+                            if (inIndex >= 0 || !running.get()) break
+                        }
                         if (inIndex >= 0) {
                             val inBuf = codec.getInputBuffer(inIndex)
                             if (inBuf != null) {
@@ -197,7 +295,7 @@ class HardwareVideoPlayer(
                                 inBuf.put(payloadBuf, 0, size)
                                 val frameUs = 1_000_000L / configuredFps.get().coerceIn(15, 240)
                                 val ptsUs = ptsCounter.incrementAndGet() * frameUs
-                                val codecFlags = if ((flags and 1) != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                val codecFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                                 codec.queueInputBuffer(inIndex, 0, size, ptsUs, codecFlags)
                             }
                         }
@@ -206,8 +304,8 @@ class HardwareVideoPlayer(
                     }
                 }
             } catch (_: Exception) {
-                // Retry briefly if Windows is restarting the encoder on live reconfig.
-                try { Thread.sleep(250) } catch (_: InterruptedException) { break }
+                // Retry quickly if Windows is restarting the encoder on live reconfig.
+                try { Thread.sleep(80) } catch (_: InterruptedException) { break }
             } finally {
                 try { socket?.close() } catch (_: Exception) {}
                 if (activeSocket === socket) activeSocket = null

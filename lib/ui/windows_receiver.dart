@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +9,8 @@ import '../core/network/udp_server.dart';
 import '../core/network/stylus_event.dart';
 import '../core/network/webrtc_signaler.dart';
 import '../core/network/stream_quality.dart';
+import '../core/network/ipv4_utils.dart';
+import '../core/network/lan_discovery.dart';
 
 class WindowsReceiverScreen extends StatefulWidget {
   const WindowsReceiverScreen({super.key});
@@ -19,18 +20,28 @@ class WindowsReceiverScreen extends StatefulWidget {
 }
 
 class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
-  final UdpServer _server = UdpServer();
+  final UdpServer _server = UdpServer(port: VirtualStylusPorts.stylusUdp);
+  late final LanDiscoveryResponder _discoveryResponder;
   static const MethodChannel _channel = MethodChannel('com.virtualstylus/pen');
-  String _localIp = 'Loading...';
+
+  // Network adapter selection & dynamic QR
+  List<NetworkAdapterInfo> _adapters = const [];
+  String? _selectedAdapterName;
+  String _localIp = 'Ağ taranıyor...';
+  bool _isScanningAdapters = false;
 
   // Video Streaming (Native HW DXGI+MF primary, WebRTC fallback)
   bool _enableScreenMirroring = true;
+  bool _peerMirrorEnabled = true;
   bool _usingNativeHwStream = false;
+  VideoCodecPreference? _activeStreamCodec;
+  Timer? _handshakeStartTimer;
   StreamQualityMode _qualityMode = StreamQualityMode.balanced;
   ManualStreamSettings _manualSettings = const ManualStreamSettings();
   VideoCodecPreference _videoCodec = VideoCodecPreference.auto;
   Map<VideoCodecPreference, CodecCapability> _codecCapabilities = {};
   Map<VideoCodecPreference, CodecCapability> _tabletCodecCapabilities = {};
+  int _captureSourceWidth = 1920;
   int _captureSourceHeight = 1080;
   int _pcRefreshRate = 60;
   int? _tabletRefreshRate;
@@ -43,6 +54,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
 
+  bool get _isMirroringActive => _enableScreenMirroring && _peerMirrorEnabled;
+
   VideoCodecPreference get _effectiveCodec =>
       _videoCodec == VideoCodecPreference.auto
           ? resolveAutoCodec(_codecCapabilities, _tabletCodecCapabilities)
@@ -54,6 +67,29 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       return false;
     }
     return _codecCapabilities[codec]?.hardware == true;
+  }
+
+  String get _sessionModeTitle =>
+      _isMirroringActive ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu';
+
+  String get _sessionModeSubtitle {
+    if (_connectedIp == null) {
+      return _enableScreenMirroring
+          ? 'Hazır • Görüntü aktarımı açık'
+          : 'Hazır • Görüntü aktarımı kapalı (yalnızca kalem/dokunma)';
+    }
+    if (_isMirroringActive) {
+      return _usingNativeHwStream
+          ? 'Bağlı • Native Donanım Akışı (${_effectiveCodec.label})'
+          : 'Bağlı • WebRTC Akışı (${_effectiveCodec.label})';
+    }
+    if (!_enableScreenMirroring && !_peerMirrorEnabled) {
+      return 'Her iki tarafta görüntü aktarımı kapalı';
+    }
+    if (!_enableScreenMirroring) {
+      return 'PC tarafında görüntü aktarımı kapalı';
+    }
+    return 'Tablet tarafında görüntü aktarımı kapalı';
   }
 
   Map<String, dynamic> _buildHwStreamArgs() {
@@ -69,7 +105,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       'targetHeight': targetHeight,
       'fps': cfg.maxFramerate,
       'maxMbps': (cfg.maxBitrateKbps / 1000).round().clamp(2, kMaxManualMbps),
-      'port': 4002,
+      'port': VirtualStylusPorts.hwVideoTcp,
     };
   }
 
@@ -80,17 +116,75 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     } catch (_) {}
   }
 
+  Future<void> _stopAllVideoStreaming({bool notifyPeer = false}) async {
+    _handshakeStartTimer?.cancel();
+    _handshakeStartTimer = null;
+    _activeStreamCodec = null;
+    await _stopHwStream();
+    _closeWebRtc();
+    if (mounted) {
+      setState(() {
+        _liveStatsSummary = null;
+      });
+    } else {
+      _liveStatsSummary = null;
+    }
+    if (notifyPeer && _connectedIp != null) {
+      _signaler?.sendMessage({
+        'type': 'stream_mode',
+        'mode': 'stylus_only',
+      });
+    }
+  }
+
+  Future<void> _syncMirroringPipeline({bool forceRestart = false}) async {
+    if (_connectedIp == null) return;
+    _handshakeStartTimer?.cancel();
+    _handshakeStartTimer = null;
+
+    if (!_isMirroringActive) {
+      await _stopAllVideoStreaming(notifyPeer: true);
+      return;
+    }
+
+    final desiredHw = _shouldUseNativeHwStream;
+    final desiredCodec = _effectiveCodec;
+
+    if (!forceRestart) {
+      if (desiredHw && _usingNativeHwStream && _activeStreamCodec == desiredCodec) {
+        try {
+          await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+        } catch (_) {}
+        return;
+      }
+      if (!desiredHw &&
+          !_usingNativeHwStream &&
+          _peerConnection != null &&
+          _activeStreamCodec == desiredCodec) {
+        return;
+      }
+    }
+
+    await _startMirroringSession();
+  }
+
   Future<void> _startMirroringSession() async {
-    if (!_enableScreenMirroring || _connectedIp == null) return;
+    if (!_isMirroringActive || _connectedIp == null) {
+      await _stopAllVideoStreaming(notifyPeer: _connectedIp != null);
+      return;
+    }
+    final desiredCodec = _effectiveCodec;
     if (_shouldUseNativeHwStream) {
       _closeWebRtc();
       try {
         await _channel.invokeMethod('startHwStream', _buildHwStreamArgs());
         _usingNativeHwStream = true;
+        _activeStreamCodec = desiredCodec;
+        if (mounted) setState(() {});
         _signaler?.sendMessage({
           'type': 'stream_mode',
           'mode': 'native_hw',
-          'port': 4002,
+          'port': VirtualStylusPorts.hwVideoTcp,
         });
         _startStatsPolling();
         return;
@@ -101,6 +195,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     }
 
     await _stopHwStream();
+    _activeStreamCodec = desiredCodec;
+    if (mounted) setState(() {});
     _signaler?.sendMessage({
       'type': 'stream_mode',
       'mode': 'webrtc',
@@ -117,15 +213,19 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         maxDisplayHz: _effectiveMaxHz,
       );
 
-  int _detectScreenHeight() {
+  void _detectScreenDimensions() {
     try {
       final views = PlatformDispatcher.instance.views;
       if (views.isNotEmpty) {
-        final h = views.first.display.size.height.round();
-        if (h > 0) return h;
+        final size = views.first.display.size;
+        final w = size.width.round();
+        final h = size.height.round();
+        if (w > 0 && h > 0) {
+          _captureSourceWidth = w;
+          _captureSourceHeight = h;
+        }
       }
     } catch (_) {}
-    return _captureSourceHeight;
   }
 
   Future<MediaStream> _openDesktopStream(String sourceId, int fps) async {
@@ -174,10 +274,67 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   @override
   void initState() {
     super.initState();
-    _loadPrefs();
+    _detectScreenDimensions();
+    _discoveryResponder = LanDiscoveryResponder(
+      port: VirtualStylusPorts.discoveryUdp,
+      getPreferredIp: () => _localIp,
+      getAllIps: () => _adapters.map((a) => a.ip).toList(),
+      getMirrorEnabled: () => _enableScreenMirroring,
+      getIsBusy: () => _connectedIp != null,
+    );
+    _initAll();
+  }
+
+  Future<void> _initAll() async {
+    await _loadPrefs();
     _detectCodecCapabilities();
-    _initServer();
-    _startSignalingServer();
+    await _initServer();
+    await _startSignalingServer();
+    await _discoveryResponder.start();
+  }
+
+  Future<void> _refreshNetworkAdapters() async {
+    if (mounted) {
+      setState(() => _isScanningAdapters = true);
+    }
+    try {
+      final adapters = await listLocalIpv4Adapters();
+      NetworkAdapterInfo? chosen;
+      if (_selectedAdapterName != null) {
+        for (final a in adapters) {
+          if (a.name == _selectedAdapterName) {
+            chosen = a;
+            break;
+          }
+        }
+      }
+      chosen ??= adapters.isNotEmpty ? adapters.first : null;
+
+      if (mounted) {
+        setState(() {
+          _adapters = adapters;
+          _selectedAdapterName = chosen?.name;
+          _localIp = chosen?.ip ?? 'Ağ bağdaştırıcısı bulunamadı';
+          _isScanningAdapters = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _localIp = 'Ağ tarama hatası: $e';
+          _isScanningAdapters = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _selectAdapter(NetworkAdapterInfo adapter) async {
+    setState(() {
+      _selectedAdapterName = adapter.name;
+      _localIp = adapter.ip;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('preferredAdapterName', adapter.name);
   }
 
   Future<void> _detectCodecCapabilities() async {
@@ -239,11 +396,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
     if (_connectedIp != null) {
       _sendCodecCapabilitiesToPeer();
+      await _syncMirroringPipeline();
     }
   }
 
   void _sendCodecCapabilitiesToPeer() {
     if (_signaler == null || _codecCapabilities.isEmpty) return;
+    _detectScreenDimensions();
     final serialized = <String, dynamic>{};
     for (final entry in _codecCapabilities.entries) {
       serialized[entry.key.name] = entry.value.toMap();
@@ -252,7 +411,17 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       'type': 'codec_capabilities',
       'codec': _videoCodec.name,
       'pcHz': _pcRefreshRate,
+      'pcWidth': _captureSourceWidth,
+      'pcHeight': _captureSourceHeight,
+      'mirrorEnabled': _enableScreenMirroring,
       'capabilities': serialized,
+    });
+  }
+
+  void _sendMirrorStateToPeer() {
+    _signaler?.sendMessage({
+      'type': 'mirror_state',
+      'enabled': _enableScreenMirroring,
     });
   }
 
@@ -263,8 +432,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
     final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
+    final savedMirror = prefs.getBool('enableScreenMirroring') ?? true;
+    final savedAdapter = prefs.getString('preferredAdapterName');
     if (mounted) {
       setState(() {
+        _enableScreenMirroring = savedMirror;
+        _selectedAdapterName = savedAdapter;
         _qualityMode = streamQualityModeFromName(savedMode);
         _videoCodec = videoCodecPreferenceFromName(savedCodec);
         _manualSettings = ManualStreamSettings(
@@ -299,8 +472,9 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       });
     }
 
-    if (changed && _connectedIp != null && _enableScreenMirroring) {
+    if (changed && _connectedIp != null && _isMirroringActive) {
       if (_shouldUseNativeHwStream && _usingNativeHwStream) {
+        _activeStreamCodec = _effectiveCodec;
         try {
           await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
         } catch (e) {
@@ -358,30 +532,18 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   Future<void> _initServer() async {
+    await _refreshNetworkAdapters();
     try {
-      final interfaces = await NetworkInterface.list();
-      String? ip;
-      for (var interface in interfaces) {
-        for (var addr in interface.addresses) {
-          if (addr.type == InternetAddressType.IPv4 && !addr.isLoopback) {
-            ip = addr.address;
-            break;
-          }
-        }
-        if (ip != null) break;
-      }
-      setState(() {
-        _localIp = ip ?? 'Could not determine IP';
-      });
-
       await _server.start();
       _server.events.listen((event) {
         _injectEvent(event);
       });
     } catch (e) {
-      setState(() {
-        _localIp = 'Error: $e';
-      });
+      if (mounted) {
+        setState(() {
+          _localIp = 'UDP Hatası: $e';
+        });
+      }
     }
   }
 
@@ -410,35 +572,54 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     }
   }
 
-  void _toggleScreenMirroring(bool value) {
+  Future<void> _toggleScreenMirroring(bool value) async {
     setState(() {
       _enableScreenMirroring = value;
     });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('enableScreenMirroring', value);
 
-    if (value) {
-      _startSignalingServer();
-    } else {
-      _stopSignalingServer();
+    // Keep TCP 4001 control connection alive! Only toggle video streaming and
+    // sync the active mode (Stylus Only vs Stylus + Görüntü) with Android.
+    if (_connectedIp != null) {
+      _sendMirrorStateToPeer();
+      await _syncMirroringPipeline();
     }
   }
 
   Future<void> _startSignalingServer() async {
+    _signaler?.stop();
     _signaler = WebRtcSignaler(
-      port: 4001,
+      port: VirtualStylusPorts.controlTcp,
       onConnect: (ip) {
         _clearTouches();
+        _handshakeStartTimer?.cancel();
         setState(() {
           _connectedIp = ip;
+          _peerMirrorEnabled = true;
         });
         _server.lockedIp = ip;
         _sendCodecCapabilitiesToPeer();
-        _startMirroringSession();
+        _sendMirrorStateToPeer();
+
+        // Wait briefly (~220ms) for Android's tablet_codec_capabilities &
+        // mirror_state handshake so Auto codec picks Native HW H264/H265
+        // directly instead of prematurely starting software WebRTC VP8.
+        _handshakeStartTimer = Timer(const Duration(milliseconds: 220), () {
+          if (_connectedIp != null) {
+            _syncMirroringPipeline();
+          }
+        });
       },
       onDisconnect: () {
+        _handshakeStartTimer?.cancel();
+        _handshakeStartTimer = null;
         _clearTouches();
         _stopHwStream();
+        _activeStreamCodec = null;
         setState(() {
           _connectedIp = null;
+          _peerMirrorEnabled = true;
           _tabletCodecCapabilities = {};
           _tabletRefreshRate = null;
           _liveStatsSummary = null;
@@ -452,6 +633,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   void _stopSignalingServer() {
+    _handshakeStartTimer?.cancel();
+    _handshakeStartTimer = null;
     _signaler?.stop();
     _signaler = null;
     _stopHwStream();
@@ -461,7 +644,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   Future<void> _setupWebRtcAndSendOffer() async {
     _isRemoteSet = false;
     _remoteCandidates.clear();
-    
+
     final configuration = {
       "iceServers": [], // P2P local network, no stun needed
       "sdpSemantics": "unified-plan",
@@ -480,7 +663,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
     // Get screen stream
     try {
-      _captureSourceHeight = _detectScreenHeight();
+      _detectScreenDimensions();
       final sources = await desktopCapturer.getSources(types: [SourceType.Screen]);
       if (sources.isNotEmpty) {
         final source = sources.first; // primary monitor
@@ -551,6 +734,22 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
   void _handleSignalingMessage(Map<String, dynamic> message) async {
     final type = message['type'];
+    if (type == 'mirror_state') {
+      final enabled = message['enabled'] == true;
+      if (mounted) {
+        setState(() {
+          _peerMirrorEnabled = enabled;
+        });
+      } else {
+        _peerMirrorEnabled = enabled;
+      }
+      // If we already have tablet capabilities (or tablet turned mirror off),
+      // apply immediately without waiting for the handshake timer.
+      if (!enabled || _tabletCodecCapabilities.isNotEmpty) {
+        await _syncMirroringPipeline();
+      }
+      return;
+    }
     if (type == 'quality_mode') {
       final mode = streamQualityModeFromName(message['mode'] as String?);
       final manualMap = message['manual'] is Map
@@ -581,11 +780,15 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         }
       }
       final tabHz = (message['tabletHz'] as num?)?.toInt();
+      final peerMirror = message['mirrorEnabled'];
       if (mounted) {
         setState(() {
           _tabletCodecCapabilities = parsed;
           if (tabHz != null && tabHz >= 30) {
             _tabletRefreshRate = tabHz.clamp(30, kMaxSupportedFps);
+          }
+          if (peerMirror is bool) {
+            _peerMirrorEnabled = peerMirror;
           }
         });
       } else {
@@ -593,13 +796,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         if (tabHz != null && tabHz >= 30) {
           _tabletRefreshRate = tabHz.clamp(30, kMaxSupportedFps);
         }
+        if (peerMirror is bool) {
+          _peerMirrorEnabled = peerMirror;
+        }
       }
-      // Update active stream if display Hz cap changed (e.g., 144Hz PC + 120Hz tablet).
-      if (_usingNativeHwStream) {
-        try {
-          await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
-        } catch (_) {}
-      }
+      // Re-evaluate pipeline now that BOTH PC and Tablet capabilities & Hz are known
+      // (switches immediately to Native HW H264/H265 instead of software VP8).
+      await _syncMirroringPipeline();
       return;
     }
 
@@ -650,6 +853,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
   @override
   void dispose() {
+    _handshakeStartTimer?.cancel();
+    _discoveryResponder.stop();
     _clearTouches();
     _stopSignalingServer();
     _server.stop();
@@ -677,8 +882,184 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     );
   }
 
+  Widget _buildModeBadge() {
+    final activeMirror = _isMirroringActive;
+    final accent = _connectedIp == null
+        ? (_enableScreenMirroring ? Colors.blueAccent : Colors.amberAccent)
+        : (activeMirror ? Colors.greenAccent : Colors.amberAccent);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+      decoration: BoxDecoration(
+        color: accent.withOpacity(0.12),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: accent.withOpacity(0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            activeMirror ? Icons.cast_connected : Icons.edit_outlined,
+            color: accent,
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                _sessionModeTitle,
+                style: TextStyle(
+                  color: accent,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              Text(
+                _sessionModeSubtitle,
+                style: const TextStyle(
+                  color: Colors.white70,
+                  fontSize: 11,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAdapterSelector() {
+    return Container(
+      width: 400,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.28),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.lan_outlined, color: Colors.blueAccent, size: 16),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Ağ Bağdaştırıcıları (QR seçilen IP\'ye göre güncellenir)',
+                  style: TextStyle(
+                    color: Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              IconButton(
+                onPressed: _isScanningAdapters ? null : _refreshNetworkAdapters,
+                icon: _isScanningAdapters
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 18, color: Colors.blueAccent),
+                tooltip: 'Ağ bağdaştırıcılarını yenile',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_adapters.isEmpty)
+            const Text(
+              'Aktif IPv4 ağ bağdaştırıcısı bulunamadı.',
+              style: TextStyle(color: Colors.white38, fontSize: 12),
+            )
+          else
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 165),
+              child: ListView.separated(
+                shrinkWrap: true,
+                itemCount: _adapters.length,
+                separatorBuilder: (_, __) => const SizedBox(height: 6),
+                itemBuilder: (context, index) {
+                  final adapter = _adapters[index];
+                  final selected = adapter.ip == _localIp &&
+                      adapter.name == _selectedAdapterName;
+                  return InkWell(
+                    onTap: () => _selectAdapter(adapter),
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: selected
+                            ? Colors.blueAccent.withOpacity(0.22)
+                            : Colors.white.withOpacity(0.04),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: selected
+                              ? Colors.blueAccent
+                              : Colors.white.withOpacity(0.08),
+                        ),
+                      ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            selected
+                                ? Icons.radio_button_checked
+                                : Icons.radio_button_off,
+                            size: 16,
+                            color: selected ? Colors.blueAccent : Colors.white38,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              adapter.displayLabel,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: adapter.isVirtual
+                                    ? Colors.white54
+                                    : Colors.white,
+                                fontSize: 12,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            adapter.ip,
+                            style: TextStyle(
+                              color: selected
+                                  ? Colors.lightBlueAccent
+                                  : Colors.white70,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final validLocalIp = isValidIpv4(_localIp);
     return Scaffold(
       body: Container(
         decoration: const BoxDecoration(
@@ -690,6 +1071,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         ),
         child: Center(
           child: SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
@@ -703,20 +1085,24 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                           color: Colors.blueAccent.withOpacity(0.1),
                           shape: BoxShape.circle,
                         ),
-                        child: const Icon(Icons.wifi_tethering, size: 64, color: Colors.blueAccent),
+                        child: const Icon(Icons.wifi_tethering, size: 56, color: Colors.blueAccent),
                       ),
-                      const SizedBox(height: 24),
+                      const SizedBox(height: 18),
                       const Text(
                         'VirtualStylus',
-                        style: TextStyle(color: Colors.white, fontSize: 36, fontWeight: FontWeight.w800, letterSpacing: 1.2),
+                        style: TextStyle(color: Colors.white, fontSize: 34, fontWeight: FontWeight.w800, letterSpacing: 1.2),
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        _connectedIp != null ? 'Client is connected securely.' : 'Server is running and ready to connect',
-                        style: TextStyle(color: _connectedIp != null ? Colors.greenAccent : Colors.white60, fontSize: 16),
+                        _connectedIp != null
+                            ? 'Cihaz güvenli şekilde bağlandı.'
+                            : 'Sunucu çalışıyor ve bağlantıya hazır',
+                        style: TextStyle(color: _connectedIp != null ? Colors.greenAccent : Colors.white60, fontSize: 15),
                       ),
-                      const SizedBox(height: 32),
-                      
+                      const SizedBox(height: 14),
+                      _buildModeBadge(),
+                      const SizedBox(height: 22),
+
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 16),
                         decoration: BoxDecoration(
@@ -727,50 +1113,64 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                         child: Column(
                           children: [
                             Text(
-                              _connectedIp != null ? 'CONNECTED DEVICE IP' : 'LOCAL IP ADDRESS', 
+                              _connectedIp != null
+                                  ? 'BAĞLI CİHAZ IP ADRESİ'
+                                  : (_selectedAdapterName != null
+                                      ? 'SEÇİLİ AĞ • $_selectedAdapterName'
+                                      : 'YEREL IP ADRESİ'),
                               style: TextStyle(
-                                color: _connectedIp != null ? Colors.greenAccent : Colors.blueAccent, 
-                                fontSize: 12, 
-                                fontWeight: FontWeight.bold, 
-                                letterSpacing: 2
-                              )
+                                color: _connectedIp != null ? Colors.greenAccent : Colors.blueAccent,
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                letterSpacing: 1.5,
+                              ),
                             ),
                             const SizedBox(height: 8),
                             Text(
                               _connectedIp ?? _localIp,
-                              style: const TextStyle(color: Colors.white, fontSize: 42, fontWeight: FontWeight.w300, letterSpacing: 3),
+                              style: const TextStyle(color: Colors.white, fontSize: 38, fontWeight: FontWeight.w300, letterSpacing: 2.5),
                             ),
                           ],
                         ),
                       ),
-                      const SizedBox(height: 32),
+                      const SizedBox(height: 20),
 
-                      if (_connectedIp == null && _localIp.contains('.'))
-                        Container(
-                          padding: const EdgeInsets.all(16),
-                          decoration: BoxDecoration(
-                            color: Colors.white,
-                            borderRadius: BorderRadius.circular(20),
-                            boxShadow: [
-                              BoxShadow(color: Colors.blueAccent.withOpacity(0.2), blurRadius: 20, spreadRadius: 5)
-                            ],
+                      if (_connectedIp == null) ...[
+                        _buildAdapterSelector(),
+                        if (validLocalIp) ...[
+                          const SizedBox(height: 20),
+                          Container(
+                            padding: const EdgeInsets.all(14),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(20),
+                              boxShadow: [
+                                BoxShadow(color: Colors.blueAccent.withOpacity(0.2), blurRadius: 20, spreadRadius: 5)
+                              ],
+                            ),
+                            child: QrImageView(
+                              key: ValueKey(_localIp),
+                              data: _localIp,
+                              version: QrVersions.auto,
+                              size: 170.0,
+                              eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.square, color: Colors.black87),
+                              dataModuleStyle: const QrDataModuleStyle(dataModuleShape: QrDataModuleShape.circle, color: Colors.black87),
+                            ),
                           ),
-                          child: QrImageView(
-                            data: _localIp,
-                            version: QrVersions.auto,
-                            size: 180.0,
-                            eyeStyle: const QrEyeStyle(eyeShape: QrEyeShape.square, color: Colors.black87),
-                            dataModuleStyle: const QrDataModuleStyle(dataModuleShape: QrDataModuleShape.circle, color: Colors.black87),
-                          ),
-                        ),
-                      
+                        ],
+                      ],
+
                       if (_connectedIp != null)
-                        const Padding(
-                          padding: EdgeInsets.symmetric(vertical: 40.0),
-                          child: Icon(Icons.check_circle_outline, size: 100, color: Colors.greenAccent),
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 28.0),
+                          child: Icon(
+                            _isMirroringActive ? Icons.check_circle_outline : Icons.draw_outlined,
+                            size: 86,
+                            color: _isMirroringActive ? Colors.greenAccent : Colors.amberAccent,
+                          ),
                         ),
 
-                      const SizedBox(height: 32),
+                      const SizedBox(height: 24),
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
@@ -784,7 +1184,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                           ),
                           const SizedBox(width: 12),
                           const Text(
-                            'Screen Mirroring (WebRTC)',
+                            'Ekran Görüntü Aktarımı',
                             style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500),
                           ),
                         ],
@@ -1063,10 +1463,19 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                     ],
                   ),
                 ),
-                const SizedBox(height: 32),
-                const Text(
-                  'Listening on UDP 4000 • TCP 4001',
-                  style: TextStyle(color: Colors.white30, fontSize: 12, letterSpacing: 1),
+                const SizedBox(height: 24),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.28),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Colors.white.withOpacity(0.06)),
+                  ),
+                  child: const Text(
+                    'Aktif Portlar: ${VirtualStylusPorts.footerLabel}',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white54, fontSize: 11, letterSpacing: 0.4),
+                  ),
                 ),
               ],
             ),
