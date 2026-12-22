@@ -34,6 +34,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   bool _enableScreenMirroring = true;
   bool _peerMirrorEnabled = true;
   bool _usingNativeHwStream = false;
+  int _streamGeneration = 0;
   VideoCodecPreference? _activeStreamCodec;
   Timer? _handshakeStartTimer;
   StreamQualityMode _qualityMode = StreamQualityMode.balanced;
@@ -117,6 +118,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   Future<void> _stopAllVideoStreaming({bool notifyPeer = false}) async {
+    _streamGeneration++;
     _handshakeStartTimer?.cancel();
     _handshakeStartTimer = null;
     _activeStreamCodec = null;
@@ -173,11 +175,16 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       await _stopAllVideoStreaming(notifyPeer: _connectedIp != null);
       return;
     }
+    final gen = ++_streamGeneration;
     final desiredCodec = _effectiveCodec;
     if (_shouldUseNativeHwStream) {
       _closeWebRtc();
       try {
         await _channel.invokeMethod('startHwStream', _buildHwStreamArgs());
+        if (gen != _streamGeneration || !_isMirroringActive || _connectedIp == null) {
+          await _stopHwStream();
+          return;
+        }
         _usingNativeHwStream = true;
         _activeStreamCodec = desiredCodec;
         if (mounted) setState(() {});
@@ -195,13 +202,16 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     }
 
     await _stopHwStream();
+    if (gen != _streamGeneration || !_isMirroringActive || _connectedIp == null) {
+      return;
+    }
     _activeStreamCodec = desiredCodec;
     if (mounted) setState(() {});
     _signaler?.sendMessage({
       'type': 'stream_mode',
       'mode': 'webrtc',
     });
-    await _setupWebRtcAndSendOffer();
+    await _setupWebRtcAndSendOffer(gen);
   }
 
   int get _effectiveMaxHz =>
@@ -419,9 +429,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   void _sendMirrorStateToPeer() {
+    _detectScreenDimensions();
     _signaler?.sendMessage({
       'type': 'mirror_state',
       'enabled': _enableScreenMirroring,
+      'pcWidth': _captureSourceWidth,
+      'pcHeight': _captureSourceHeight,
     });
   }
 
@@ -508,13 +521,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     await prefs.setInt('manualFps', nextManual.fps);
     await prefs.setInt('manualMaxMbps', nextManual.maxMbps);
 
-    if (_usingNativeHwStream) {
+    if (_isMirroringActive && _usingNativeHwStream) {
       try {
         await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
       } catch (e) {
         debugPrint('Failed to update HW stream quality: $e');
       }
-    } else if (_peerConnection != null) {
+    } else if (_isMirroringActive && _peerConnection != null) {
       final cfg = _activeQualityConfig;
       if (cfg.maxFramerate != _currentCaptureFps) {
         await _restartCaptureForFps(cfg.maxFramerate);
@@ -594,6 +607,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       onConnect: (ip) {
         _clearTouches();
         _handshakeStartTimer?.cancel();
+        _streamGeneration++;
         setState(() {
           _connectedIp = ip;
           _peerMirrorEnabled = true;
@@ -602,16 +616,20 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         _sendCodecCapabilitiesToPeer();
         _sendMirrorStateToPeer();
 
-        // Wait briefly (~220ms) for Android's tablet_codec_capabilities &
-        // mirror_state handshake so Auto codec picks Native HW H264/H265
-        // directly instead of prematurely starting software WebRTC VP8.
-        _handshakeStartTimer = Timer(const Duration(milliseconds: 220), () {
-          if (_connectedIp != null) {
-            _syncMirroringPipeline();
-          }
-        });
+        // Wait briefly for Android's mirror_state & tablet_codec_capabilities
+        // handshake (~10ms on LAN) before starting any video pipeline.
+        if (_enableScreenMirroring) {
+          _handshakeStartTimer = Timer(const Duration(milliseconds: 450), () {
+            if (_connectedIp != null) {
+              _syncMirroringPipeline();
+            }
+          });
+        } else {
+          _stopAllVideoStreaming(notifyPeer: true);
+        }
       },
       onDisconnect: () {
+        _streamGeneration++;
         _handshakeStartTimer?.cancel();
         _handshakeStartTimer = null;
         _clearTouches();
@@ -633,6 +651,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   void _stopSignalingServer() {
+    _streamGeneration++;
     _handshakeStartTimer?.cancel();
     _handshakeStartTimer = null;
     _signaler?.stop();
@@ -641,7 +660,14 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     _closeWebRtc();
   }
 
-  Future<void> _setupWebRtcAndSendOffer() async {
+  Future<void> _setupWebRtcAndSendOffer(int generation) async {
+    bool isStale() =>
+        generation != _streamGeneration ||
+        !_isMirroringActive ||
+        _connectedIp == null;
+
+    if (isStale()) return;
+
     _isRemoteSet = false;
     _remoteCandidates.clear();
 
@@ -650,9 +676,15 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       "sdpSemantics": "unified-plan",
     };
 
-    _peerConnection = await createPeerConnection(configuration);
+    final pc = await createPeerConnection(configuration);
+    if (isStale()) {
+      await pc.close();
+      return;
+    }
+    _peerConnection = pc;
 
-    _peerConnection!.onIceCandidate = (candidate) {
+    pc.onIceCandidate = (candidate) {
+      if (isStale()) return;
       _signaler?.sendMessage({
         'type': 'candidate',
         'candidate': candidate.candidate,
@@ -665,28 +697,49 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     try {
       _detectScreenDimensions();
       final sources = await desktopCapturer.getSources(types: [SourceType.Screen]);
+      if (isStale()) {
+        _closeWebRtc();
+        return;
+      }
       if (sources.isNotEmpty) {
         final source = sources.first; // primary monitor
         _captureSourceId = source.id;
         final cfg = _activeQualityConfig;
-        _localStream = await _openDesktopStream(source.id, cfg.maxFramerate);
+        final stream = await _openDesktopStream(source.id, cfg.maxFramerate);
+        if (isStale()) {
+          for (final track in stream.getTracks()) {
+            track.stop();
+          }
+          await stream.dispose();
+          _closeWebRtc();
+          return;
+        }
+        _localStream = stream;
         _currentCaptureFps = cfg.maxFramerate;
 
-        for (final track in _localStream!.getTracks()) {
-          await _peerConnection!.addTrack(track, _localStream!);
+        for (final track in stream.getTracks()) {
+          await pc.addTrack(track, stream);
         }
 
         final resolvedCfg = _activeQualityConfig;
-        await applyVideoSenderParameters(_peerConnection!, resolvedCfg);
+        await applyVideoSenderParameters(pc, resolvedCfg);
 
-        final RTCSessionDescription rawOffer = await _peerConnection!.createOffer();
+        final RTCSessionDescription rawOffer = await pc.createOffer();
+        if (isStale()) {
+          _closeWebRtc();
+          return;
+        }
         final optimizedSdp = optimizeVideoSdp(
           rawOffer.sdp ?? '',
           resolvedCfg,
           codecPreference: _effectiveCodec,
         );
         final offer = RTCSessionDescription(optimizedSdp, rawOffer.type);
-        await _peerConnection!.setLocalDescription(offer);
+        await pc.setLocalDescription(offer);
+        if (isStale()) {
+          _closeWebRtc();
+          return;
+        }
 
         _signaler?.sendMessage({
           'type': 'offer',
@@ -806,7 +859,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       return;
     }
 
-    if (_peerConnection == null) return;
+    if (!_isMirroringActive || _peerConnection == null) return;
 
     if (type == 'answer') {
       final resolvedCfg = _activeQualityConfig;

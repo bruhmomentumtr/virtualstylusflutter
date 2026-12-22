@@ -86,6 +86,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   bool _mirrorScreen = true;
   bool _hostMirrorEnabled = true;
   bool _usingNativeHwStream = false;
+  int _videoGeneration = 0;
   int? _nativeTextureId;
   int _nativeVideoWidth = 0;
   int _nativeVideoHeight = 0;
@@ -195,11 +196,16 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   Future<void> _startNativeVideo(int port) async {
     final hostIp = _connectedHostIp;
     if (!_isMirroringActive || hostIp == null || hostIp.isEmpty) return;
+    final gen = ++_videoGeneration;
     try {
       final texId = await _deviceChannel.invokeMethod<int>('startNativeVideo', {
         'hostIp': hostIp,
         'port': port,
       });
+      if (gen != _videoGeneration || !_isMirroringActive || !_isConnected) {
+        await _stopNativeVideo();
+        return;
+      }
       if (mounted && texId != null && texId >= 0) {
         setState(() {
           _nativeTextureId = texId;
@@ -364,6 +370,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   Future<void> _stopVideoOnly() async {
+    _videoGeneration++;
     await _stopNativeVideo();
     await _peerConnection?.close();
     _peerConnection = null;
@@ -557,12 +564,22 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
     if (type == 'mirror_state') {
       final enabled = message['enabled'] == true;
+      final pcW = (message['pcWidth'] as num?)?.toInt();
+      final pcH = (message['pcHeight'] as num?)?.toInt();
       if (mounted) {
         setState(() {
           _hostMirrorEnabled = enabled;
+          if (pcW != null && pcW > 0 && pcH != null && pcH > 0) {
+            _pcScreenWidth = pcW;
+            _pcScreenHeight = pcH;
+          }
         });
       } else {
         _hostMirrorEnabled = enabled;
+        if (pcW != null && pcW > 0 && pcH != null && pcH > 0) {
+          _pcScreenWidth = pcW;
+          _pcScreenHeight = pcH;
+        }
       }
       if (!enabled) {
         await _stopVideoOnly();
@@ -647,10 +664,15 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
     if (type == 'offer') {
       if (!_isMirroringActive) return;
+      final gen = ++_videoGeneration;
+      bool isStale() => gen != _videoGeneration || !_isMirroringActive || !_isConnected;
+
       if (_peerConnection != null) {
         await _peerConnection!.close();
         _peerConnection = null;
       }
+      if (isStale()) return;
+
       _isRemoteSet = false;
       _remoteCandidates.clear();
 
@@ -659,9 +681,15 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         "sdpSemantics": "unified-plan",
       };
 
-      _peerConnection = await createPeerConnection(configuration);
+      final pc = await createPeerConnection(configuration);
+      if (isStale()) {
+        await pc.close();
+        return;
+      }
+      _peerConnection = pc;
 
-      _peerConnection!.onIceCandidate = (candidate) {
+      pc.onIceCandidate = (candidate) {
+        if (isStale()) return;
         _signaler?.sendMessage({
           'type': 'candidate',
           'candidate': candidate.candidate,
@@ -670,38 +698,50 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         });
       };
 
-      _peerConnection!.onAddStream = (stream) {
-        if (_isMirroringActive) {
+      pc.onAddStream = (stream) {
+        if (!isStale()) {
           _remoteRenderer.srcObject = stream;
           setState(() {}); // trigger rebuild to show video
         }
       };
 
-      _peerConnection!.onTrack = (event) {
-        if (_isMirroringActive && event.track.kind == 'video') {
+      pc.onTrack = (event) {
+        if (!isStale() && event.track.kind == 'video') {
           _remoteRenderer.srcObject = event.streams[0];
           setState(() {});
         }
       };
 
-      await _peerConnection!.setRemoteDescription(
+      await pc.setRemoteDescription(
         RTCSessionDescription(message['sdp'], type),
       );
+      if (isStale()) {
+        await _stopVideoOnly();
+        return;
+      }
 
       _isRemoteSet = true;
       for (var cand in _remoteCandidates) {
-        await _peerConnection!.addCandidate(cand);
+        await pc.addCandidate(cand);
       }
       _remoteCandidates.clear();
 
-      final rawAnswer = await _peerConnection!.createAnswer();
+      final rawAnswer = await pc.createAnswer();
+      if (isStale()) {
+        await _stopVideoOnly();
+        return;
+      }
       final optimizedSdp = optimizeVideoSdp(
         rawAnswer.sdp ?? '',
         _activeQualityConfig,
         codecPreference: _effectiveCodec,
       );
       final answer = RTCSessionDescription(optimizedSdp, rawAnswer.type);
-      await _peerConnection!.setLocalDescription(answer);
+      await pc.setLocalDescription(answer);
+      if (isStale()) {
+        await _stopVideoOnly();
+        return;
+      }
 
       _signaler?.sendMessage({
         'type': 'answer',
@@ -709,6 +749,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       });
 
     } else if (type == 'candidate') {
+      if (!_isMirroringActive) return;
       final cand = RTCIceCandidate(message['candidate'], message['sdpMid'], message['sdpMLineIndex']);
       if (_isRemoteSet && _peerConnection != null) {
         await _peerConnection!.addCandidate(cand);
@@ -719,6 +760,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   void _closeWebRtc() {
+    _videoGeneration++;
     _stopNativeVideo();
     _peerConnection?.close();
     _peerConnection = null;
@@ -756,34 +798,37 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
-  void _handlePointerEvent(PointerEvent event, BoxConstraints constraints) {
-    if (_client == null) return;
-
-    double videoWidth = 16.0;
-    double videoHeight = 9.0;
+  Size _resolveTargetAspectSize() {
     if (_usingNativeHwStream &&
         _nativeVideoWidth > 0 &&
         _nativeVideoHeight > 0) {
-      videoWidth = _nativeVideoWidth.toDouble();
-      videoHeight = _nativeVideoHeight.toDouble();
-    } else if (_remoteRenderer.value.width > 0 &&
-        _remoteRenderer.value.height > 0) {
-      videoWidth = _remoteRenderer.value.width.toDouble();
-      videoHeight = _remoteRenderer.value.height.toDouble();
-    } else if (_pcScreenWidth > 0 && _pcScreenHeight > 0) {
-      videoWidth = _pcScreenWidth.toDouble();
-      videoHeight = _pcScreenHeight.toDouble();
+      return Size(_nativeVideoWidth.toDouble(), _nativeVideoHeight.toDouble());
     }
+    if (_remoteRenderer.value.width > 0 && _remoteRenderer.value.height > 0) {
+      return Size(
+        _remoteRenderer.value.width.toDouble(),
+        _remoteRenderer.value.height.toDouble(),
+      );
+    }
+    if (_pcScreenWidth > 0 && _pcScreenHeight > 0) {
+      return Size(_pcScreenWidth.toDouble(), _pcScreenHeight.toDouble());
+    }
+    return const Size(16.0, 9.0);
+  }
 
+  Rect _computeActiveCanvasRect(BoxConstraints constraints) {
+    final target = _resolveTargetAspectSize();
     final screenWidth = constraints.maxWidth;
     final screenHeight = constraints.maxHeight;
+    if (screenWidth <= 0 || screenHeight <= 0) {
+      return Rect.zero;
+    }
 
-    final videoRatio = videoWidth / videoHeight;
+    final videoRatio = target.width / target.height;
     final screenRatio = screenWidth / screenHeight;
 
     double drawnWidth;
     double drawnHeight;
-
     if (videoRatio > screenRatio) {
       drawnWidth = screenWidth;
       drawnHeight = screenWidth / videoRatio;
@@ -794,9 +839,17 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
     final xOffset = (screenWidth - drawnWidth) / 2.0;
     final yOffset = (screenHeight - drawnHeight) / 2.0;
+    return Rect.fromLTWH(xOffset, yOffset, drawnWidth, drawnHeight);
+  }
 
-    final x = ((event.localPosition.dx - xOffset) / drawnWidth).clamp(0.0, 1.0);
-    final y = ((event.localPosition.dy - yOffset) / drawnHeight).clamp(0.0, 1.0);
+  void _handlePointerEvent(PointerEvent event, BoxConstraints constraints) {
+    if (_client == null) return;
+
+    final activeRect = _computeActiveCanvasRect(constraints);
+    if (activeRect.width <= 0 || activeRect.height <= 0) return;
+
+    final x = ((event.localPosition.dx - activeRect.left) / activeRect.width).clamp(0.0, 1.0);
+    final y = ((event.localPosition.dy - activeRect.top) / activeRect.height).clamp(0.0, 1.0);
 
     EventAction action = EventAction.move;
     if (event is PointerDownEvent) {
@@ -1297,9 +1350,16 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     return Expanded(
       flex: 92,
       child: Container(
-        color: Colors.black,
+        color: const Color(0xFF050508),
         child: LayoutBuilder(
           builder: (context, constraints) {
+            final activeRect = _computeActiveCanvasRect(constraints);
+            final accentColor =
+                _isMirroringActive ? Colors.blueAccent : Colors.amberAccent;
+            final aspectLabel = (_pcScreenWidth > 0 && _pcScreenHeight > 0)
+                ? '${_pcScreenWidth}×$_pcScreenHeight'
+                : '16:9';
+
             return Stack(
               children: [
                 if (hasNativeVideo)
@@ -1325,57 +1385,90 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                       filterQuality: FilterQuality.low,
                     ),
                   )
-                else
-                  Positioned.fill(
+                else if (activeRect.width > 0 && activeRect.height > 0)
+                  Positioned.fromRect(
+                    rect: activeRect,
                     child: IgnorePointer(
-                      child: Center(
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 24,
-                            vertical: 18,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.04),
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(
-                              color: (_isMirroringActive
-                                      ? Colors.blueAccent
-                                      : Colors.amberAccent)
-                                  .withOpacity(0.28),
-                            ),
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
+                      child: Container(
+                        decoration: const BoxDecoration(
+                          color: Color(0xFF0E1320),
+                        ),
+                        child: CustomPaint(
+                          painter: _SafeAreaFramePainter(accentColor: accentColor),
+                          child: Stack(
                             children: [
-                              Icon(
-                                _isMirroringActive
-                                    ? Icons.cast_connected
-                                    : Icons.draw_outlined,
-                                size: 42,
-                                color: _isMirroringActive
-                                    ? Colors.blueAccent.withOpacity(0.8)
-                                    : Colors.amberAccent.withOpacity(0.85),
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                _sessionModeTitle,
-                                style: TextStyle(
-                                  color: _isMirroringActive
-                                      ? Colors.white70
-                                      : Colors.amberAccent,
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w700,
+                              Positioned(
+                                top: 10,
+                                left: 12,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 4,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withOpacity(0.5),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: accentColor.withOpacity(0.35),
+                                    ),
+                                  ),
+                                  child: Text(
+                                    'Güvenli Çizim Alanı • $aspectLabel',
+                                    style: TextStyle(
+                                      color: accentColor.withOpacity(0.9),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                                 ),
                               ),
-                              const SizedBox(height: 4),
-                              Text(
-                                _isMirroringActive
-                                    ? 'PC ekran görüntüsü bekleniyor...'
-                                    : '$_sessionModeSubtitle • Kalem ve dokunmatik aktif',
-                                textAlign: TextAlign.center,
-                                style: const TextStyle(
-                                  color: Colors.white54,
-                                  fontSize: 12,
+                              Center(
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 24,
+                                    vertical: 16,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withOpacity(0.35),
+                                    borderRadius: BorderRadius.circular(18),
+                                    border: Border.all(
+                                      color: accentColor.withOpacity(0.28),
+                                    ),
+                                  ),
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        _isMirroringActive
+                                            ? Icons.cast_connected
+                                            : Icons.draw_outlined,
+                                        size: 38,
+                                        color: accentColor.withOpacity(0.85),
+                                      ),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        _sessionModeTitle,
+                                        style: TextStyle(
+                                          color: _isMirroringActive
+                                              ? Colors.white70
+                                              : Colors.amberAccent,
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.w700,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        _isMirroringActive
+                                            ? 'PC ekran görüntüsü bekleniyor...'
+                                            : '$_sessionModeSubtitle • Kalem ve dokunmatik aktif',
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(
+                                          color: Colors.white54,
+                                          fontSize: 12,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ],
@@ -2147,4 +2240,67 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       ),
     );
   }
+}
+
+class _SafeAreaFramePainter extends CustomPainter {
+  final Color accentColor;
+
+  const _SafeAreaFramePainter({required this.accentColor});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    // Subtle 3x3 orientation guide lines inside the active PC screen area.
+    final gridPaint = Paint()
+      ..color = Colors.white.withOpacity(0.05)
+      ..strokeWidth = 1.0
+      ..style = PaintingStyle.stroke;
+
+    for (int i = 1; i <= 2; i++) {
+      final dx = size.width * (i / 3.0);
+      canvas.drawLine(Offset(dx, 0), Offset(dx, size.height), gridPaint);
+      final dy = size.height * (i / 3.0);
+      canvas.drawLine(Offset(0, dy), Offset(size.width, dy), gridPaint);
+    }
+
+    // Crisp outer border marking exact PC monitor boundaries.
+    final borderPaint = Paint()
+      ..color = accentColor.withOpacity(0.5)
+      ..strokeWidth = 1.5
+      ..style = PaintingStyle.stroke;
+    canvas.drawRect(
+      Rect.fromLTWH(0.75, 0.75, size.width - 1.5, size.height - 1.5),
+      borderPaint,
+    );
+
+    // High-contrast corner L-brackets so all 4 screen corners stand out.
+    final cornerLen = (size.shortestSide * 0.08).clamp(16.0, 28.0);
+    final cornerPaint = Paint()
+      ..color = accentColor
+      ..strokeWidth = 2.8
+      ..strokeCap = StrokeCap.square
+      ..style = PaintingStyle.stroke;
+
+    const m = 1.5;
+    final w = size.width - m;
+    final h = size.height - m;
+
+    // Top-left
+    canvas.drawLine(const Offset(m, m), Offset(m + cornerLen, m), cornerPaint);
+    canvas.drawLine(const Offset(m, m), Offset(m, m + cornerLen), cornerPaint);
+    // Top-right
+    canvas.drawLine(Offset(w, m), Offset(w - cornerLen, m), cornerPaint);
+    canvas.drawLine(Offset(w, m), Offset(w, m + cornerLen), cornerPaint);
+    // Bottom-left
+    canvas.drawLine(Offset(m, h), Offset(m + cornerLen, h), cornerPaint);
+    canvas.drawLine(Offset(m, h), Offset(m, h - cornerLen), cornerPaint);
+    // Bottom-right
+    canvas.drawLine(Offset(w, h), Offset(w - cornerLen, h), cornerPaint);
+    canvas.drawLine(Offset(w, h), Offset(w, h - cornerLen), cornerPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _SafeAreaFramePainter oldDelegate) =>
+      oldDelegate.accentColor != accentColor;
 }
