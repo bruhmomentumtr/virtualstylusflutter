@@ -49,7 +49,15 @@ jobs:
             TMP_EXTRACT="$RUNNER_TEMP/webrtc_extract"
             rm -rf "$TMP_EXTRACT"
             mkdir -p "$TMP_EXTRACT"
-            unzip -q "$ZIP" -d "$TMP_EXTRACT"
+            if command -v unzip >/dev/null 2>&1; then
+              unzip -q "$ZIP" -d "$TMP_EXTRACT"
+            elif command -v 7z >/dev/null 2>&1; then
+              7z x -y "$ZIP" -o"$TMP_EXTRACT" >/dev/null
+            else
+              WIN_ZIP=$(cygpath -w "$ZIP")
+              WIN_TMP=$(cygpath -w "$TMP_EXTRACT")
+              powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$WIN_ZIP' -DestinationPath '$WIN_TMP' -Force"
+            fi
             ENTRIES=$(ls "$TMP_EXTRACT")
             ENTRY_COUNT=$(echo "$ENTRIES" | wc -l)
             if [ "$ENTRY_COUNT" = "1" ] && [ -d "$TMP_EXTRACT/$ENTRIES" ]; then
