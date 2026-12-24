@@ -19,6 +19,7 @@ class HwVideoStreamer {
     int target_height = 0;  // 0 = Native screen height
     int fps = 60;
     int max_mbps = 12;
+    std::string monitor_device_name;  // Empty = primary display
   };
 
   struct Stats {

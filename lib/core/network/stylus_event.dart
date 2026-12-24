@@ -14,6 +14,9 @@ class StylusEvent {
   final int sequence;
   /// Bitmask of stylus side buttons: bit 0 (1) = barrel button.
   final int penButtons;
+  /// Stylus tilt angles in degrees [-90, 90] matching Windows POINTER_PEN_INFO.
+  final int tiltX;
+  final int tiltY;
 
   StylusEvent({
     required this.action,
@@ -25,12 +28,17 @@ class StylusEvent {
     this.activeTouchMask = -1,
     this.sequence = -1,
     this.penButtons = 0,
+    this.tiltX = 0,
+    this.tiltY = 0,
   });
 
   Uint8List toBytes() {
-    final int byteLength = penButtons != 0
-        ? 23
-        : (sequence >= 0 ? 22 : (activeTouchMask >= 0 ? 20 : 18));
+    final bool hasTilt = tiltX != 0 || tiltY != 0;
+    final int byteLength = hasTilt
+        ? 25
+        : (penButtons != 0
+            ? 23
+            : (sequence >= 0 ? 22 : (activeTouchMask >= 0 ? 20 : 18)));
     final data = ByteData(byteLength);
     data.setUint8(0, action.index);
     data.setUint8(1, kind.index);
@@ -54,6 +62,10 @@ class StylusEvent {
     }
     if (byteLength >= 23) {
       data.setUint8(22, penButtons & 0xFF);
+    }
+    if (byteLength >= 25) {
+      data.setInt8(23, tiltX.clamp(-90, 90));
+      data.setInt8(24, tiltY.clamp(-90, 90));
     }
     return data.buffer.asUint8List();
   }
@@ -89,6 +101,12 @@ class StylusEvent {
     if (bytes.length >= 23) {
       penButtons = data.getUint8(22);
     }
+    int tiltX = 0;
+    int tiltY = 0;
+    if (bytes.length >= 25) {
+      tiltX = data.getInt8(23).clamp(-90, 90);
+      tiltY = data.getInt8(24).clamp(-90, 90);
+    }
     return StylusEvent(
       action: EventAction.values[actionIdx],
       kind: PointerKind.values[kindIdx],
@@ -99,6 +117,8 @@ class StylusEvent {
       activeTouchMask: activeTouchMask,
       sequence: sequence,
       penButtons: penButtons,
+      tiltX: tiltX,
+      tiltY: tiltY,
     );
   }
 }

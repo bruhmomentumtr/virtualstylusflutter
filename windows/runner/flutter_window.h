@@ -39,6 +39,8 @@ class FlutterWindow : public Win32Window {
                                                 LONG x,
                                                 LONG y,
                                                 DWORD flags,
+                                                LONG origin_x,
+                                                LONG origin_y,
                                                 LONG screen_width,
                                                 LONG screen_height);
 
@@ -48,8 +50,15 @@ class FlutterWindow : public Win32Window {
                         LONG y,
                         int active_touch_mask,
                         int sequence,
+                        LONG origin_x,
+                        LONG origin_y,
                         LONG screen_width,
                         LONG screen_height);
+
+  void GetActiveMonitorRect(LONG* origin_x,
+                            LONG* origin_y,
+                            LONG* width,
+                            LONG* height) const;
 
   void ClearAllTouches();
 
@@ -76,6 +85,13 @@ class FlutterWindow : public Win32Window {
   bool pen_in_contact_ = false;
   LONG last_pen_x_ = 0;
   LONG last_pen_y_ = 0;
+
+  // Selected target monitor bounds in virtual desktop coordinates.
+  bool has_target_monitor_ = false;
+  LONG target_monitor_left_ = 0;
+  LONG target_monitor_top_ = 0;
+  LONG target_monitor_width_ = 1920;
+  LONG target_monitor_height_ = 1080;
 
   HwVideoStreamer hw_video_streamer_;
 };

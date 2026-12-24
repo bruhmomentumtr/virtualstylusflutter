@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui';
 import 'dart:convert';
 import 'package:flutter/gestures.dart';
@@ -13,6 +14,115 @@ import '../core/network/webrtc_signaler.dart';
 import '../core/network/stream_quality.dart';
 import '../core/network/ipv4_utils.dart';
 import '../core/network/lan_discovery.dart';
+
+enum PalmRejectionMode {
+  auto,
+  penOnly,
+  off,
+}
+
+extension PalmRejectionModeX on PalmRejectionMode {
+  String get label {
+    switch (this) {
+      case PalmRejectionMode.auto:
+        return 'Otomatik';
+      case PalmRejectionMode.penOnly:
+        return 'Sadece Kalem';
+      case PalmRejectionMode.off:
+        return 'Kapalı';
+    }
+  }
+
+  String get description {
+    switch (this) {
+      case PalmRejectionMode.auto:
+        return 'Kalem algılandığında dokunmatiği o an kapatır, kalem uzaklaşınca açar.';
+      case PalmRejectionMode.penOnly:
+        return 'Ekran yayınında da dokunmatiği tamamen kapatır, yalnızca kalem aktarılır.';
+      case PalmRejectionMode.off:
+        return 'Kalem ve dokunmatik aynı anda açık (cihazın kendi koruması kullanılır).';
+    }
+  }
+}
+
+PalmRejectionMode palmRejectionModeFromName(String? name) {
+  for (final mode in PalmRejectionMode.values) {
+    if (mode.name == name) return mode;
+  }
+  return PalmRejectionMode.auto;
+}
+
+class _ShortcutKeyOption {
+  final int vk;
+  final String label;
+  const _ShortcutKeyOption(this.vk, this.label);
+}
+
+final List<_ShortcutKeyOption> _kShortcutKeyOptions = [
+  ...List.generate(26, (i) => _ShortcutKeyOption(65 + i, String.fromCharCode(65 + i))),
+  ...List.generate(10, (i) => _ShortcutKeyOption(48 + i, '$i')),
+  const _ShortcutKeyOption(219, '[  (Fırça Küçült)'),
+  const _ShortcutKeyOption(221, ']  (Fırça Büyüt)'),
+  const _ShortcutKeyOption(187, '+ / ='),
+  const _ShortcutKeyOption(189, '-'),
+  const _ShortcutKeyOption(32, 'SPACE'),
+  const _ShortcutKeyOption(13, 'ENTER'),
+  const _ShortcutKeyOption(27, 'ESC'),
+  const _ShortcutKeyOption(9, 'TAB'),
+  const _ShortcutKeyOption(8, 'BACKSPACE'),
+  const _ShortcutKeyOption(46, 'DELETE'),
+  const _ShortcutKeyOption(37, '← Sol Ok'),
+  const _ShortcutKeyOption(38, '↑ Yukarı Ok'),
+  const _ShortcutKeyOption(39, '→ Sağ Ok'),
+  const _ShortcutKeyOption(40, '↓ Aşağı Ok'),
+  const _ShortcutKeyOption(36, 'HOME'),
+  const _ShortcutKeyOption(35, 'END'),
+  const _ShortcutKeyOption(33, 'PAGE UP'),
+  const _ShortcutKeyOption(34, 'PAGE DOWN'),
+  ...List.generate(12, (i) => _ShortcutKeyOption(112 + i, 'F${i + 1}')),
+];
+
+String _shortcutKeyShortName(int vk) {
+  for (final opt in _kShortcutKeyOptions) {
+    if (opt.vk == vk) {
+      final idx = opt.label.indexOf('  ');
+      return idx > 0 ? opt.label.substring(0, idx) : opt.label;
+    }
+  }
+  if (vk >= 32 && vk <= 126) return String.fromCharCode(vk);
+  return 'VK$vk';
+}
+
+final List<ShortcutItem> _kQuickShortcutPresets = [
+  ShortcutItem(label: 'Fırça -', icon: Icons.remove_circle_outline, vkCode: 219, modifiers: 0),
+  ShortcutItem(label: 'Fırça +', icon: Icons.add_circle_outline, vkCode: 221, modifiers: 0),
+  ShortcutItem(label: 'Kaydet', icon: Icons.save_outlined, vkCode: 83, modifiers: 1),
+  ShortcutItem(label: 'Geri Al', icon: Icons.undo, vkCode: 90, modifiers: 1),
+  ShortcutItem(label: 'Yinele', icon: Icons.redo, vkCode: 90, modifiers: 3),
+  ShortcutItem(label: 'Silgi', icon: Icons.auto_fix_normal, vkCode: 69, modifiers: 0),
+  ShortcutItem(label: 'Fırça', icon: Icons.brush, vkCode: 66, modifiers: 0),
+  ShortcutItem(label: 'Yaklaş', icon: Icons.zoom_in, vkCode: 187, modifiers: 1),
+  ShortcutItem(label: 'Uzaklaş', icon: Icons.zoom_out, vkCode: 189, modifiers: 1),
+  ShortcutItem(label: 'Sığdır', icon: Icons.fit_screen, vkCode: 48, modifiers: 1),
+  ShortcutItem(label: 'Seçimi Kaldır', icon: Icons.deselect, vkCode: 68, modifiers: 1),
+  ShortcutItem(label: 'Sil', icon: Icons.delete_outline, vkCode: 46, modifiers: 0),
+];
+
+final Map<int, IconData> _kShortcutIconByCodePoint = {
+  Icons.keyboard.codePoint: Icons.keyboard,
+  Icons.undo.codePoint: Icons.undo,
+  Icons.redo.codePoint: Icons.redo,
+  Icons.remove_circle_outline.codePoint: Icons.remove_circle_outline,
+  Icons.add_circle_outline.codePoint: Icons.add_circle_outline,
+  Icons.save_outlined.codePoint: Icons.save_outlined,
+  Icons.auto_fix_normal.codePoint: Icons.auto_fix_normal,
+  Icons.brush.codePoint: Icons.brush,
+  Icons.zoom_in.codePoint: Icons.zoom_in,
+  Icons.zoom_out.codePoint: Icons.zoom_out,
+  Icons.fit_screen.codePoint: Icons.fit_screen,
+  Icons.deselect.codePoint: Icons.deselect,
+  Icons.delete_outline.codePoint: Icons.delete_outline,
+};
 
 class ShortcutItem {
   final String label;
@@ -35,16 +145,14 @@ class ShortcutItem {
       };
 
   factory ShortcutItem.fromMap(Map<String, dynamic> map) {
-    int code = map['icon'];
-    IconData iconData = Icons.keyboard;
-    if (code == Icons.undo.codePoint) iconData = Icons.undo;
-    if (code == Icons.redo.codePoint) iconData = Icons.redo;
+    final code = (map['icon'] as num?)?.toInt() ?? Icons.keyboard.codePoint;
+    final iconData = _kShortcutIconByCodePoint[code] ?? Icons.keyboard;
 
     return ShortcutItem(
-      label: map['label'],
+      label: map['label']?.toString() ?? '',
       icon: iconData,
-      vkCode: map['vkCode'],
-      modifiers: map['modifiers'],
+      vkCode: (map['vkCode'] as num?)?.toInt() ?? 65,
+      modifiers: (map['modifiers'] as num?)?.toInt() ?? 0,
     );
   }
 }
@@ -67,6 +175,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
   bool _qrConnectLock = false;
   MobileScannerController? _scannerController;
 
+  // Auto-reconnect & Ping RTT state (B6)
+  int? _pingRttMs;
+  bool _manualDisconnect = false;
+  bool _isReconnecting = false;
+  int _reconnectAttempt = 0;
+  static const int _maxReconnectAttempts = 5;
+  Timer? _reconnectTimer;
+
   // LAN Discovery state
   bool _isScanningLan = false;
   bool _hasScannedLanOnce = false;
@@ -78,12 +194,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     ShortcutItem(label: 'Redo', icon: Icons.redo, vkCode: 89, modifiers: 1), // Y + Ctrl
   ];
 
-  // Multi-touch slot management (1..16) to prevent modulo collisions and
-  // synchronize active finger bitmask across UDP packets.
+  // Multi-touch slot management (1..16) & Palm Rejection (B1)
   static const int _maxTouchContacts = 16;
+  static const Duration _palmRejectionCooldown = Duration(milliseconds: 650);
   final Map<int, int> _activeTouchSlots = <int, int>{};
   int _touchSequence = 0;
   bool _penDownActive = false;
+  PalmRejectionMode _palmRejectionMode = PalmRejectionMode.auto;
+  DateTime? _lastStylusSeenAt;
 
   // Video Streaming (Native MediaCodec HW primary, WebRTC fallback)
   static const MethodChannel _deviceChannel = MethodChannel('com.virtualstylus/device');
@@ -117,7 +235,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     if (!_isConnected) {
       return _mirrorScreen
           ? 'Görüntü aktarımı açık • Stylus + Ekran'
-          : 'Görüntü aktarımı kapalı • Yalnızca kalem/dokunma';
+          : 'Görüntü aktarımı kapalı • Yalnızca kalem (dokunmatik kapalı)';
     }
     if (_isMirroringActive) {
       return _usingNativeHwStream
@@ -206,29 +324,33 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     } catch (_) {}
   }
 
+  void _releaseActiveTouchesOnly() {
+    final client = _client;
+    if (_activeTouchSlots.isEmpty) return;
+    final activeSlots = _activeTouchSlots.values.toList();
+    _activeTouchSlots.clear();
+    if (client == null) return;
+    for (final slot in activeSlots) {
+      final cancelEvent = StylusEvent(
+        action: EventAction.cancel,
+        kind: PointerKind.touch,
+        x: 0.0,
+        y: 0.0,
+        pressure: 0.0,
+        pointerId: slot,
+        activeTouchMask: 0,
+        sequence: _nextTouchSequence(),
+      );
+      client.sendEvent(cancelEvent);
+    }
+  }
+
   void _releaseAllActivePointers() {
+    _releaseActiveTouchesOnly();
     final client = _client;
     if (client == null) {
-      _activeTouchSlots.clear();
       _penDownActive = false;
       return;
-    }
-    if (_activeTouchSlots.isNotEmpty) {
-      final activeSlots = _activeTouchSlots.values.toList();
-      _activeTouchSlots.clear();
-      for (final slot in activeSlots) {
-        final cancelEvent = StylusEvent(
-          action: EventAction.cancel,
-          kind: PointerKind.touch,
-          x: 0.0,
-          y: 0.0,
-          pressure: 0.0,
-          pointerId: slot,
-          activeTouchMask: 0,
-          sequence: _nextTouchSequence(),
-        );
-        client.sendEvent(cancelEvent);
-      }
     }
     if (_penDownActive) {
       _penDownActive = false;
@@ -394,6 +516,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     setState(() {
       _shortcutsOnLeft = prefs.getBool('shortcutsOnLeft') ?? true;
       _mirrorScreen = prefs.getBool('mirrorScreen') ?? true;
+      _palmRejectionMode =
+          palmRejectionModeFromName(prefs.getString('palmRejectionMode'));
       _qualityMode = streamQualityModeFromName(prefs.getString('streamQualityMode'));
       _videoCodec = videoCodecPreferenceFromName(prefs.getString('videoCodecPreference'));
       _manualSettings = ManualStreamSettings(
@@ -413,6 +537,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('shortcutsOnLeft', _shortcutsOnLeft);
     await prefs.setBool('mirrorScreen', _mirrorScreen);
+    await prefs.setString('palmRejectionMode', _palmRejectionMode.name);
     await prefs.setString('streamQualityMode', _qualityMode.name);
     await prefs.setString('videoCodecPreference', _videoCodec.name);
     await prefs.setInt('manualTargetHeight', _manualSettings.targetHeight);
@@ -422,6 +547,16 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     await prefs.setString('shortcuts', encoded);
   }
 
+  void _setPalmRejectionMode(PalmRejectionMode mode) {
+    setState(() {
+      _palmRejectionMode = mode;
+    });
+    if (mode == PalmRejectionMode.penOnly) {
+      _releaseActiveTouchesOnly();
+    }
+    _savePrefs();
+  }
+
   Future<void> _toggleMirrorScreen(bool val) async {
     setState(() {
       _mirrorScreen = val;
@@ -429,6 +564,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     await _savePrefs();
     if (_isConnected) {
       if (!val) {
+        // Stylus-Only mode disables touch completely; release any held fingers.
+        _releaseActiveTouchesOnly();
         await _stopVideoOnly();
       }
       _sendMirrorStateToPeer();
@@ -576,11 +713,17 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       return;
     }
 
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _manualDisconnect = false;
     _disposeQrController();
     _ipController.text = ip;
     if (mounted) {
       setState(() {
         _isConnecting = true;
+        _isReconnecting = false;
+        _reconnectAttempt = 0;
+        _pingRttMs = null;
         _isScanning = false;
       });
     }
@@ -588,6 +731,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     _activeTouchSlots.clear();
     _touchSequence = 0;
     _penDownActive = false;
+    _lastStylusSeenAt = null;
     _connectedHostIp = ip;
     _hostMirrorEnabled = true;
 
@@ -625,6 +769,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       setState(() {
         _isConnecting = false;
         _isConnected = true;
+        _isReconnecting = false;
+        _reconnectAttempt = 0;
         _isScanning = false;
       });
     }
@@ -646,6 +792,11 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         });
         _sendTabletCodecCapabilitiesToPeer();
       },
+      onPingRtt: (rtt) {
+        if (mounted) {
+          setState(() => _pingRttMs = rtt);
+        }
+      },
       onMessage: _handleSignalingMessage,
       onDisconnect: _handleUnexpectedDisconnect,
     );
@@ -653,7 +804,74 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
   }
 
   void _handleUnexpectedDisconnect() {
-    final wasConnected = _isConnected;
+    if (_manualDisconnect || !mounted) return;
+    final hostIp = _connectedHostIp;
+    if (_isConnected && hostIp != null && hostIp.isNotEmpty) {
+      _releaseAllActivePointers();
+      _touchSequence = 0;
+      _client?.dispose();
+      _client = null;
+      _closeWebRtc();
+      if (_isReconnecting) return;
+      setState(() {
+        _isReconnecting = true;
+        _reconnectAttempt = 0;
+        _pingRttMs = null;
+      });
+      _attemptReconnect();
+      return;
+    }
+
+    _finishDisconnectedState(showError: false);
+  }
+
+  Future<void> _attemptReconnect() async {
+    if (_manualDisconnect || !mounted) return;
+    final hostIp = _connectedHostIp;
+    if (hostIp == null || hostIp.isEmpty) {
+      _finishDisconnectedState(showError: true);
+      return;
+    }
+
+    if (_reconnectAttempt >= _maxReconnectAttempts) {
+      _finishDisconnectedState(showError: true);
+      return;
+    }
+
+    setState(() {
+      _reconnectAttempt++;
+    });
+
+    final ok = await _startWebRtcSignaling(hostIp);
+    if (_manualDisconnect || !mounted) return;
+
+    if (ok) {
+      _client?.dispose();
+      _client = UdpClient(targetIp: hostIp, port: VirtualStylusPorts.stylusUdp);
+      await _client?.connect();
+      if (_manualDisconnect || !mounted) return;
+      setState(() {
+        _isConnected = true;
+        _isReconnecting = false;
+        _reconnectAttempt = 0;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('PC bağlantısı yeniden kuruldu.'),
+          behavior: SnackBarBehavior.floating,
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
+    _reconnectTimer?.cancel();
+    _reconnectTimer = Timer(const Duration(seconds: 2), _attemptReconnect);
+  }
+
+  void _finishDisconnectedState({required bool showError}) {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _releaseAllActivePointers();
     _touchSequence = 0;
     _client?.dispose();
@@ -665,12 +883,15 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       setState(() {
         _isConnected = false;
         _isConnecting = false;
+        _isReconnecting = false;
+        _reconnectAttempt = 0;
+        _pingRttMs = null;
         _hostMirrorEnabled = true;
       });
-      if (wasConnected) {
+      if (showError) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('PC ile bağlantı kesildi.'),
+            content: Text('PC ile bağlantı kesildi (yeniden bağlanılamadı).'),
             behavior: SnackBarBehavior.floating,
           ),
         );
@@ -704,6 +925,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         }
       }
       if (!enabled) {
+        _releaseActiveTouchesOnly();
         await _stopVideoOnly();
       }
       return;
@@ -738,6 +960,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         _remoteRenderer.srcObject = null;
         await _startNativeVideo(port);
       } else if (mode == 'stylus_only') {
+        _releaseActiveTouchesOnly();
         await _stopVideoOnly();
       } else {
         await _stopNativeVideo();
@@ -779,6 +1002,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         }
       });
       if (hostMirror == false) {
+        _releaseActiveTouchesOnly();
         await _stopVideoOnly();
       }
       return;
@@ -895,6 +1119,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
   }
 
   void _disconnect() {
+    _manualDisconnect = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     _releaseAllActivePointers();
     _touchSequence = 0;
     _client?.dispose();
@@ -905,6 +1132,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       setState(() {
         _isConnected = false;
         _isConnecting = false;
+        _isReconnecting = false;
+        _reconnectAttempt = 0;
+        _pingRttMs = null;
         _hostMirrorEnabled = true;
       });
     }
@@ -955,6 +1185,27 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     return Rect.fromLTWH(xOffset, yOffset, drawnWidth, drawnHeight);
   }
 
+  (int, int) _computeStylusTiltDegrees(PointerEvent event) {
+    final tilt = event.tilt;
+    if (tilt <= 0.001) return (0, 0);
+    final tanTilt = math.tan(tilt.clamp(0.0, 1.55));
+    final orient = event.orientation;
+    final tx = (math.atan(math.sin(orient) * tanTilt) * 180.0 / math.pi)
+        .round()
+        .clamp(-90, 90);
+    final ty = (math.atan(-math.cos(orient) * tanTilt) * 180.0 / math.pi)
+        .round()
+        .clamp(-90, 90);
+    return (tx, ty);
+  }
+
+  bool get _isStylusRecentlyActive {
+    if (_penDownActive) return true;
+    final last = _lastStylusSeenAt;
+    if (last == null) return false;
+    return DateTime.now().difference(last) < _palmRejectionCooldown;
+  }
+
   void _handlePointerEvent(PointerEvent event, BoxConstraints constraints) {
     if (_client == null) return;
 
@@ -980,6 +1231,40 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     if (event.kind == PointerDeviceKind.invertedStylus) kind = PointerKind.invertedStylus;
     if (event.kind == PointerDeviceKind.mouse) kind = PointerKind.mouse;
 
+    final isStylus =
+        kind == PointerKind.stylus || kind == PointerKind.invertedStylus;
+
+    // B1 Palm Rejection:
+    // - In Stylus-Only mode, touch is ALWAYS completely disabled (stylus only).
+    // - In Screen Mirroring mode, follow user's PalmRejectionMode setting.
+    if (kind == PointerKind.touch) {
+      if (!_isMirroringActive) {
+        if (_activeTouchSlots.isNotEmpty) {
+          _releaseActiveTouchesOnly();
+        }
+        return;
+      }
+      if (_palmRejectionMode == PalmRejectionMode.penOnly) {
+        if (_activeTouchSlots.isNotEmpty) {
+          _releaseActiveTouchesOnly();
+        }
+        return;
+      }
+      if (_palmRejectionMode == PalmRejectionMode.auto &&
+          _isStylusRecentlyActive) {
+        if (_activeTouchSlots.isNotEmpty) {
+          _releaseActiveTouchesOnly();
+        }
+        return;
+      }
+    } else if (isStylus) {
+      _lastStylusSeenAt = DateTime.now();
+      if ((!_isMirroringActive || _palmRejectionMode != PalmRejectionMode.off) &&
+          _activeTouchSlots.isNotEmpty) {
+        _releaseActiveTouchesOnly();
+      }
+    }
+
     // Normalize stylus pressure using device-reported [pressureMin, pressureMax]
     // so EMR/S-Pen styluses with pressureMax > 1.0 do not clip prematurely.
     double normalizedPressure = event.pressure;
@@ -992,6 +1277,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     }
 
     int penButtons = 0;
+    int tiltX = 0;
+    int tiltY = 0;
     if (kind != PointerKind.touch) {
       if ((event.buttons & kPrimaryStylusButton) != 0 ||
           (event.buttons & kSecondaryStylusButton) != 0) {
@@ -1001,6 +1288,11 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         _penDownActive = true;
       } else if (action == EventAction.up || action == EventAction.cancel) {
         _penDownActive = false;
+      }
+      if (isStylus) {
+        final tilt = _computeStylusTiltDegrees(event);
+        tiltX = tilt.$1;
+        tiltY = tilt.$2;
       }
     }
 
@@ -1036,6 +1328,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       activeTouchMask: activeMask,
       sequence: sequence,
       penButtons: penButtons,
+      tiltX: tiltX,
+      tiltY: tiltY,
     );
 
     _client!.sendEvent(stylusEvent);
@@ -1281,10 +1575,56 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     );
   }
 
+  Color _pingColor(int ms) {
+    if (ms <= 15) return Colors.greenAccent;
+    if (ms <= 45) return Colors.amberAccent;
+    return Colors.redAccent;
+  }
+
+  Widget _buildPalmRejectionSelector({
+    required PalmRejectionMode selectedMode,
+    required ValueChanged<PalmRejectionMode> onSelected,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Avuç İçi Reddi (Ekran Yayınında Dokunmatik)',
+          style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: PalmRejectionMode.values.map((mode) {
+            final selected = selectedMode == mode;
+            return ChoiceChip(
+              label: Text(mode.label, style: const TextStyle(fontSize: 12)),
+              selected: selected,
+              selectedColor: Colors.blueAccent,
+              backgroundColor: Colors.white.withOpacity(0.08),
+              labelStyle: TextStyle(color: selected ? Colors.white : Colors.white70),
+              side: BorderSide.none,
+              visualDensity: VisualDensity.compact,
+              onSelected: (_) => onSelected(mode),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          selectedMode.description,
+          style: const TextStyle(color: Colors.white54, fontSize: 11),
+        ),
+      ],
+    );
+  }
+
   void _showQualityDialog() {
     StreamQualityMode dialogMode = _qualityMode;
     ManualStreamSettings dialogManual = _manualSettings;
     VideoCodecPreference dialogCodec = _videoCodec;
+    PalmRejectionMode dialogPalm = _palmRejectionMode;
     String? liveStats;
     Timer? dialogStatsTimer;
 
@@ -1293,7 +1633,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       builder: (context) {
         return AlertDialog(
           backgroundColor: Colors.grey[900],
-          title: const Text('Stream Quality & Codec', style: TextStyle(color: Colors.white)),
+          title: const Text('Yayın & Kalem Ayarları', style: TextStyle(color: Colors.white)),
           content: StatefulBuilder(
             builder: (context, setDialogState) {
               dialogStatsTimer ??= Timer.periodic(const Duration(seconds: 1), (_) async {
@@ -1325,12 +1665,13 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                 manual: dialogManual,
                 maxDisplayHz: _effectiveMaxHz,
               );
+              final pingText = _pingRttMs != null ? 'Ping: ${_pingRttMs!} ms' : null;
               return SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (liveStats != null) ...[
+                    if (liveStats != null || pingText != null) ...[
                       Container(
                         width: double.infinity,
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
@@ -1340,7 +1681,8 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                           border: Border.all(color: Colors.greenAccent.withOpacity(0.3)),
                         ),
                         child: Text(
-                          liveStats!,
+                          [if (liveStats != null) liveStats!, if (pingText != null) pingText]
+                              .join(' • '),
                           style: const TextStyle(color: Colors.greenAccent, fontSize: 11, fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -1388,6 +1730,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                         _setVideoCodec(codec);
                       },
                     ),
+                    const SizedBox(height: 16),
+                    _buildPalmRejectionSelector(
+                      selectedMode: dialogPalm,
+                      onSelected: (mode) {
+                        setDialogState(() => dialogPalm = mode);
+                        _setPalmRejectionMode(mode);
+                      },
+                    ),
                   ],
                 ),
               );
@@ -1396,7 +1746,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
-              child: const Text('Done'),
+              child: const Text('Tamam'),
             ),
           ],
         );
@@ -1418,40 +1768,88 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       builder: (context) {
         return AlertDialog(
           backgroundColor: Colors.grey[900],
-          title: const Text('Add Custom Shortcut', style: TextStyle(color: Colors.white)),
+          title: const Text('Kısayol Ekle', style: TextStyle(color: Colors.white)),
           content: StatefulBuilder(
             builder: (context, setDialogState) {
               return SingleChildScrollView(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    const Text(
+                      'Hızlı Çizim Kısayolları (tek dokunuşla ekle)',
+                      style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: _kQuickShortcutPresets.map((preset) {
+                        return ActionChip(
+                          avatar: Icon(preset.icon, size: 16, color: Colors.lightBlueAccent),
+                          label: Text(preset.label, style: const TextStyle(color: Colors.white, fontSize: 12)),
+                          backgroundColor: Colors.white.withOpacity(0.08),
+                          side: BorderSide(color: Colors.white.withOpacity(0.12)),
+                          onPressed: () {
+                            setState(() {
+                              _shortcuts.add(preset);
+                              _savePrefs();
+                            });
+                            Navigator.pop(context);
+                          },
+                        );
+                      }).toList(),
+                    ),
+                    const Divider(color: Colors.white24, height: 24),
+                    const Text(
+                      'Özel Kısayol',
+                      style: TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 6),
                     TextField(
                       style: const TextStyle(color: Colors.white),
-                      decoration: const InputDecoration(labelText: 'Label (e.g. Save)', labelStyle: TextStyle(color: Colors.white54)),
+                      decoration: const InputDecoration(
+                        labelText: 'Etiket (örn: Kaydet)',
+                        labelStyle: TextStyle(color: Colors.white54),
+                      ),
                       onChanged: (val) => label = val,
                     ),
                     const SizedBox(height: 10),
                     DropdownButtonFormField<int>(
                       value: vkCode,
-                      dropdownColor: Colors.grey[800],
+                      dropdownColor: Colors.grey[850],
                       style: const TextStyle(color: Colors.white),
-                      items: List.generate(26, (index) => DropdownMenuItem(value: 65 + index, child: Text(String.fromCharCode(65 + index))))..add(const DropdownMenuItem(value: 32, child: Text("SPACE"))),
+                      items: _kShortcutKeyOptions
+                          .map((opt) => DropdownMenuItem<int>(
+                                value: opt.vk,
+                                child: Text(opt.label),
+                              ))
+                          .toList(),
                       onChanged: (val) {
                         if (val != null) setDialogState(() => vkCode = val);
                       },
-                      decoration: const InputDecoration(labelText: 'Key', labelStyle: TextStyle(color: Colors.white54)),
+                      decoration: const InputDecoration(
+                        labelText: 'Tuş',
+                        labelStyle: TextStyle(color: Colors.white54),
+                      ),
                     ),
                     CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Ctrl', style: TextStyle(color: Colors.white)),
                       value: ctrl,
                       onChanged: (val) => setDialogState(() => ctrl = val!),
                     ),
                     CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Shift', style: TextStyle(color: Colors.white)),
                       value: shift,
                       onChanged: (val) => setDialogState(() => shift = val!),
                     ),
                     CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Alt', style: TextStyle(color: Colors.white)),
                       value: alt,
                       onChanged: (val) => setDialogState(() => alt = val!),
@@ -1462,18 +1860,25 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
             },
           ),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('İptal')),
             ElevatedButton(
               onPressed: () {
-                if (label.isEmpty) label = String.fromCharCode(vkCode);
-                int mods = (ctrl ? 1 : 0) | (shift ? 2 : 0) | (alt ? 4 : 0);
+                final finalLabel = label.trim().isEmpty
+                    ? _shortcutKeyShortName(vkCode)
+                    : label.trim();
+                final mods = (ctrl ? 1 : 0) | (shift ? 2 : 0) | (alt ? 4 : 0);
                 setState(() {
-                  _shortcuts.add(ShortcutItem(label: label, icon: Icons.keyboard, vkCode: vkCode, modifiers: mods));
+                  _shortcuts.add(ShortcutItem(
+                    label: finalLabel,
+                    icon: Icons.keyboard,
+                    vkCode: vkCode,
+                    modifiers: mods,
+                  ));
                   _savePrefs();
                 });
                 Navigator.pop(context);
               },
-              child: const Text('Add'),
+              child: const Text('Ekle'),
             ),
           ],
         );
@@ -1601,7 +2006,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                                       Text(
                                         _isMirroringActive
                                             ? 'PC ekran görüntüsü bekleniyor...'
-                                            : '$_sessionModeSubtitle • Kalem ve dokunmatik aktif',
+                                            : '$_sessionModeSubtitle • Yalnızca kalem aktif (dokunmatik kapalı)',
                                         textAlign: TextAlign.center,
                                         style: const TextStyle(
                                           color: Colors.white54,
@@ -1629,6 +2034,66 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                     child: const SizedBox.expand(),
                   ),
                 ),
+                if (_isReconnecting)
+                  Positioned(
+                    top: 16,
+                    left: 16,
+                    right: 16,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xEE1A1408),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: Colors.amberAccent.withOpacity(0.6),
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withOpacity(0.45),
+                              blurRadius: 16,
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.amberAccent,
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Flexible(
+                              child: Text(
+                                'Bağlantı koptu • Yeniden bağlanılıyor ($_reconnectAttempt/$_maxReconnectAttempts)...',
+                                style: const TextStyle(
+                                  color: Colors.amberAccent,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            TextButton(
+                              onPressed: _disconnect,
+                              style: TextButton.styleFrom(
+                                foregroundColor: Colors.white70,
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              child: const Text('İptal'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             );
           },
@@ -1734,6 +2199,43 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                   ),
                 ),
                 Divider(color: Colors.white.withOpacity(0.1), height: 18),
+                if (_pingRttMs != null || _isReconnecting) ...[
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4.0),
+                    child: Container(
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 3),
+                      decoration: BoxDecoration(
+                        color: (_isReconnecting
+                                ? Colors.amberAccent
+                                : _pingColor(_pingRttMs!))
+                            .withOpacity(0.14),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: (_isReconnecting
+                                  ? Colors.amberAccent
+                                  : _pingColor(_pingRttMs!))
+                              .withOpacity(0.35),
+                        ),
+                      ),
+                      child: Text(
+                        _isReconnecting ? '...' : '${_pingRttMs!}ms',
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: _isReconnecting
+                              ? Colors.amberAccent
+                              : _pingColor(_pingRttMs!),
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                ],
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4.0),
                   child: Material(
@@ -2051,6 +2553,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
 
   @override
   void dispose() {
+    _manualDisconnect = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
     WidgetsBinding.instance.removeObserver(this);
     _setKeepScreenOn(false);
     _disposeQrController();
@@ -2283,7 +2788,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                           child: SwitchListTile(
                             title: const Text('Ekran Görüntü Aktarımı', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w500)),
                             subtitle: Text(
-                              _mirrorScreen ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu',
+                              _mirrorScreen ? 'Stylus + Görüntü Modu' : 'Yalnızca Stylus Modu (dokunmatik kapalı)',
                               style: const TextStyle(color: Colors.white54, fontSize: 12),
                             ),
                             value: _mirrorScreen,
@@ -2295,6 +2800,32 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                           ),
                         ),
                       ),
+                      if (!_mirrorScreen) ...[
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: 350,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: Colors.amberAccent.withOpacity(0.08),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: Colors.amberAccent.withOpacity(0.28)),
+                            ),
+                            child: const Row(
+                              children: [
+                                Icon(Icons.pan_tool_outlined, color: Colors.amberAccent, size: 18),
+                                SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    'Yalnızca Stylus modunda el/parmak dokunmatiği otomatik kapatılır; sadece kalem aktarılır.',
+                                    style: TextStyle(color: Colors.white70, fontSize: 11),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
                       if (_mirrorScreen) ...[
                         const SizedBox(height: 16),
                         SizedBox(
@@ -2366,6 +2897,14 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                                   child: _buildCodecSelector(
                                     selectedCodec: _videoCodec,
                                     onSelected: (codec) => _setVideoCodec(codec, notifyPeer: false),
+                                  ),
+                                ),
+                                const SizedBox(height: 10),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                  child: _buildPalmRejectionSelector(
+                                    selectedMode: _palmRejectionMode,
+                                    onSelected: _setPalmRejectionMode,
                                   ),
                                 ),
                               ],

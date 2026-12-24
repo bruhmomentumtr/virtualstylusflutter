@@ -12,6 +12,33 @@ import '../core/network/stream_quality.dart';
 import '../core/network/ipv4_utils.dart';
 import '../core/network/lan_discovery.dart';
 
+class MonitorInfo {
+  final int index;
+  final String deviceName;
+  final String friendlyName;
+  final int left;
+  final int top;
+  final int width;
+  final int height;
+  final int hz;
+  final bool isPrimary;
+
+  const MonitorInfo({
+    required this.index,
+    required this.deviceName,
+    required this.friendlyName,
+    required this.left,
+    required this.top,
+    required this.width,
+    required this.height,
+    required this.hz,
+    required this.isPrimary,
+  });
+
+  String get title => 'Ekran ${index + 1}${isPrimary ? ' (Ana)' : ''}';
+  String get subtitle => '${width}×$height @ ${hz}Hz';
+}
+
 class WindowsReceiverScreen extends StatefulWidget {
   const WindowsReceiverScreen({super.key});
 
@@ -29,6 +56,11 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   String? _selectedAdapterName;
   String _localIp = 'Ağ taranıyor...';
   bool _isScanningAdapters = false;
+
+  // Multi-monitor selection (B5)
+  List<MonitorInfo> _monitors = const [];
+  String? _selectedMonitorDeviceName;
+  bool _isScanningMonitors = false;
 
   // Video Streaming (Native HW DXGI+MF primary, WebRTC fallback)
   bool _enableScreenMirroring = true;
@@ -49,11 +81,25 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   String? _captureSourceId;
   int _currentCaptureFps = 0;
   String? _connectedIp;
+  int? _pingRttMs;
   String? _liveStatsSummary;
   Timer? _statsTimer;
   WebRtcSignaler? _signaler;
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
+
+  MonitorInfo? get _selectedMonitor {
+    if (_monitors.isEmpty) return null;
+    if (_selectedMonitorDeviceName != null) {
+      for (final m in _monitors) {
+        if (m.deviceName == _selectedMonitorDeviceName) return m;
+      }
+    }
+    for (final m in _monitors) {
+      if (m.isPrimary) return m;
+    }
+    return _monitors.first;
+  }
 
   bool get _isMirroringActive => _enableScreenMirroring && _peerMirrorEnabled;
 
@@ -106,6 +152,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       'targetHeight': targetHeight,
       'fps': cfg.maxFramerate,
       'maxMbps': (cfg.maxBitrateKbps / 1000).round().clamp(2, kMaxManualMbps),
+      'monitorDeviceName': _selectedMonitor?.deviceName ?? '',
       'port': VirtualStylusPorts.hwVideoTcp,
     };
   }
@@ -224,6 +271,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       );
 
   void _detectScreenDimensions() {
+    final selected = _selectedMonitor;
+    if (selected != null) {
+      _captureSourceWidth = selected.width;
+      _captureSourceHeight = selected.height;
+      return;
+    }
     try {
       final views = PlatformDispatcher.instance.views;
       if (views.isNotEmpty) {
@@ -236,6 +289,129 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         }
       }
     } catch (_) {}
+  }
+
+  Future<void> _applyTargetMonitorToNative(MonitorInfo? monitor) async {
+    try {
+      if (monitor == null) {
+        await _channel.invokeMethod('setTargetMonitor', null);
+      } else {
+        await _channel.invokeMethod('setTargetMonitor', {
+          'left': monitor.left,
+          'top': monitor.top,
+          'width': monitor.width,
+          'height': monitor.height,
+        });
+      }
+    } catch (e) {
+      debugPrint('Failed to apply target monitor: $e');
+    }
+  }
+
+  Future<void> _refreshMonitors({bool notifyIfConnected = false}) async {
+    if (mounted) {
+      setState(() => _isScanningMonitors = true);
+    }
+    try {
+      final raw = await _channel.invokeMethod('getMonitors');
+      final parsed = <MonitorInfo>[];
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is Map) {
+            parsed.add(MonitorInfo(
+              index: (item['index'] as num?)?.toInt() ?? parsed.length,
+              deviceName: (item['deviceName'] as String?) ?? '',
+              friendlyName: (item['friendlyName'] as String?) ?? '',
+              left: (item['left'] as num?)?.toInt() ?? 0,
+              top: (item['top'] as num?)?.toInt() ?? 0,
+              width: (item['width'] as num?)?.toInt() ?? 1920,
+              height: (item['height'] as num?)?.toInt() ?? 1080,
+              hz: ((item['hz'] as num?)?.toInt() ?? 60)
+                  .clamp(30, kMaxSupportedFps),
+              isPrimary: item['isPrimary'] == true,
+            ));
+          }
+        }
+      }
+
+      MonitorInfo? chosen;
+      if (_selectedMonitorDeviceName != null) {
+        for (final m in parsed) {
+          if (m.deviceName == _selectedMonitorDeviceName) {
+            chosen = m;
+            break;
+          }
+        }
+      }
+      if (chosen == null && parsed.isNotEmpty) {
+        chosen = parsed.firstWhere(
+          (m) => m.isPrimary,
+          orElse: () => parsed.first,
+        );
+      }
+
+      if (mounted) {
+        setState(() {
+          _monitors = parsed;
+          _selectedMonitorDeviceName = chosen?.deviceName;
+          if (chosen != null) {
+            _captureSourceWidth = chosen.width;
+            _captureSourceHeight = chosen.height;
+            _pcRefreshRate = chosen.hz;
+          }
+          _isScanningMonitors = false;
+        });
+      } else {
+        _monitors = parsed;
+        _selectedMonitorDeviceName = chosen?.deviceName;
+        if (chosen != null) {
+          _captureSourceWidth = chosen.width;
+          _captureSourceHeight = chosen.height;
+          _pcRefreshRate = chosen.hz;
+        }
+        _isScanningMonitors = false;
+      }
+
+      await _applyTargetMonitorToNative(chosen);
+      if (notifyIfConnected && _connectedIp != null && chosen != null) {
+        _sendCodecCapabilitiesToPeer();
+        _sendMirrorStateToPeer();
+      }
+    } catch (e) {
+      debugPrint('Failed to enumerate monitors: $e');
+      if (mounted) {
+        setState(() => _isScanningMonitors = false);
+      }
+    }
+  }
+
+  Future<void> _selectMonitor(MonitorInfo monitor) async {
+    final changed = _selectedMonitorDeviceName != monitor.deviceName;
+    setState(() {
+      _selectedMonitorDeviceName = monitor.deviceName;
+      _captureSourceWidth = monitor.width;
+      _captureSourceHeight = monitor.height;
+      _pcRefreshRate = monitor.hz;
+    });
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('preferredMonitorDeviceName', monitor.deviceName);
+    await _applyTargetMonitorToNative(monitor);
+
+    if (changed && _connectedIp != null) {
+      _sendCodecCapabilitiesToPeer();
+      _sendMirrorStateToPeer();
+      if (_isMirroringActive) {
+        if (_usingNativeHwStream) {
+          try {
+            await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+          } catch (e) {
+            debugPrint('Failed to switch HW stream monitor: $e');
+          }
+        } else {
+          await _syncMirroringPipeline(forceRestart: true);
+        }
+      }
+    }
   }
 
   Future<MediaStream> _openDesktopStream(String sourceId, int fps) async {
@@ -297,6 +473,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
   Future<void> _initAll() async {
     await _loadPrefs();
+    await _refreshMonitors();
     _detectCodecCapabilities();
     await _initServer();
     await _startSignalingServer();
@@ -348,12 +525,14 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   }
 
   Future<void> _detectCodecCapabilities() async {
-    try {
-      final hz = await _channel.invokeMethod<int>('getDisplayRefreshRate');
-      if (hz != null && hz >= 30) {
-        _pcRefreshRate = hz.clamp(30, kMaxSupportedFps);
-      }
-    } catch (_) {}
+    if (_selectedMonitor == null) {
+      try {
+        final hz = await _channel.invokeMethod<int>('getDisplayRefreshRate');
+        if (hz != null && hz >= 30) {
+          _pcRefreshRate = hz.clamp(30, kMaxSupportedFps);
+        }
+      } catch (_) {}
+    }
 
     Map<String, bool> hwMap = {};
     Map<String, List<String>> engineMap = {};
@@ -447,10 +626,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
     final savedMirror = prefs.getBool('enableScreenMirroring') ?? true;
     final savedAdapter = prefs.getString('preferredAdapterName');
+    final savedMonitor = prefs.getString('preferredMonitorDeviceName');
     if (mounted) {
       setState(() {
         _enableScreenMirroring = savedMirror;
         _selectedAdapterName = savedAdapter;
+        _selectedMonitorDeviceName = savedMonitor;
         _qualityMode = streamQualityModeFromName(savedMode);
         _videoCodec = videoCodecPreferenceFromName(savedCodec);
         _manualSettings = ManualStreamSettings(
@@ -572,6 +753,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         'activeTouchMask': event.activeTouchMask,
         'sequence': event.sequence,
         'penButtons': event.penButtons,
+        'tiltX': event.tiltX,
+        'tiltY': event.tiltY,
       });
     } catch (e) {
       debugPrint("Failed to inject event: $e");
@@ -611,6 +794,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         _streamGeneration++;
         setState(() {
           _connectedIp = ip;
+          _pingRttMs = null;
           _peerMirrorEnabled = true;
         });
         _server.lockedIp = ip;
@@ -638,6 +822,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         _activeStreamCodec = null;
         setState(() {
           _connectedIp = null;
+          _pingRttMs = null;
           _peerMirrorEnabled = true;
           _tabletCodecCapabilities = {};
           _tabletRefreshRate = null;
@@ -645,6 +830,11 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         });
         _server.lockedIp = null;
         _closeWebRtc();
+      },
+      onPingRtt: (rtt) {
+        if (mounted) {
+          setState(() => _pingRttMs = rtt);
+        }
       },
       onMessage: _handleSignalingMessage,
     );
@@ -703,7 +893,24 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         return;
       }
       if (sources.isNotEmpty) {
-        final source = sources.first; // primary monitor
+        DesktopCapturerSource source = sources.first;
+        final selected = _selectedMonitor;
+        if (selected != null && sources.length > 1) {
+          final devLower = selected.deviceName.toLowerCase();
+          final byName = sources.where((s) {
+            final n = s.name.toLowerCase();
+            final id = s.id.toLowerCase();
+            return (devLower.isNotEmpty &&
+                    (n.contains(devLower) || id.contains(devLower))) ||
+                n.contains('screen ${selected.index + 1}') ||
+                n.contains('display ${selected.index + 1}');
+          });
+          if (byName.isNotEmpty) {
+            source = byName.first;
+          } else if (selected.index >= 0 && selected.index < sources.length) {
+            source = sources[selected.index];
+          }
+        }
         _captureSourceId = source.id;
         final cfg = _activeQualityConfig;
         final stream = await _openDesktopStream(source.id, cfg.maxFramerate);
@@ -936,6 +1143,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     );
   }
 
+  Color _pingColor(int ms) {
+    if (ms <= 15) return Colors.greenAccent;
+    if (ms <= 45) return Colors.amberAccent;
+    return Colors.redAccent;
+  }
+
   Widget _buildModeBadge() {
     final activeMirror = _isMirroringActive;
     final accent = _connectedIp == null
@@ -979,6 +1192,39 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
               ),
             ],
           ),
+          if (_connectedIp != null && _pingRttMs != null) ...[
+            const SizedBox(width: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: _pingColor(_pingRttMs!).withOpacity(0.16),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: _pingColor(_pingRttMs!).withOpacity(0.45),
+                ),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.speed,
+                    size: 13,
+                    color: _pingColor(_pingRttMs!),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '${_pingRttMs!} ms',
+                    style: TextStyle(
+                      color: _pingColor(_pingRttMs!),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1111,6 +1357,126 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     );
   }
 
+  Widget _buildMonitorSelector() {
+    if (_monitors.isEmpty) return const SizedBox.shrink();
+    return Container(
+      width: 400,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: Colors.black.withOpacity(0.28),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.monitor, color: Colors.blueAccent, size: 16),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _monitors.length > 1
+                      ? 'Hedef Monitör (Kalem + Yayın ekranı)'
+                      : 'Aktif Monitör',
+                  style: const TextStyle(
+                    color: Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              IconButton(
+                onPressed: _isScanningMonitors
+                    ? null
+                    : () => _refreshMonitors(notifyIfConnected: true),
+                icon: _isScanningMonitors
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh, size: 18, color: Colors.blueAccent),
+                tooltip: 'Monitörleri yenile',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: _monitors.map((m) {
+              final selected = m.deviceName == _selectedMonitor?.deviceName;
+              return InkWell(
+                onTap: () => _selectMonitor(m),
+                borderRadius: BorderRadius.circular(10),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 150),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: selected
+                        ? Colors.blueAccent.withOpacity(0.22)
+                        : Colors.white.withOpacity(0.04),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: selected
+                          ? Colors.blueAccent
+                          : Colors.white.withOpacity(0.08),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        selected
+                            ? Icons.radio_button_checked
+                            : Icons.radio_button_off,
+                        size: 15,
+                        color: selected ? Colors.blueAccent : Colors.white38,
+                      ),
+                      const SizedBox(width: 6),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            m.title,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                              fontWeight: selected
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                            ),
+                          ),
+                          Text(
+                            m.subtitle,
+                            style: TextStyle(
+                              color: selected
+                                  ? Colors.lightBlueAccent
+                                  : Colors.white54,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final validLocalIp = isValidIpv4(_localIp);
@@ -1216,7 +1582,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
                       if (_connectedIp != null)
                         Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 28.0),
+                          padding: const EdgeInsets.symmetric(vertical: 20.0),
                           child: Icon(
                             _isMirroringActive ? Icons.check_circle_outline : Icons.draw_outlined,
                             size: 86,
@@ -1224,7 +1590,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                           ),
                         ),
 
-                      const SizedBox(height: 24),
+                      if (_monitors.isNotEmpty) ...[
+                        const SizedBox(height: 16),
+                        _buildMonitorSelector(),
+                      ],
+
+                      const SizedBox(height: 20),
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [

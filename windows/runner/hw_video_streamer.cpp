@@ -392,31 +392,103 @@ struct HwPipeline {
     fps = std::clamp(cfg.fps, 15, 240);
     bitrate_bps = std::clamp(cfg.max_mbps, 2, 100) * 1000000;
 
-    // 1. Create D3D11 device on primary adapter.
+    // 1. Locate requested monitor across all DXGI adapters (if specified),
+    //    then create the D3D11 device on the owning adapter.
     D3D_FEATURE_LEVEL feature_levels[] = {D3D_FEATURE_LEVEL_11_1,
                                           D3D_FEATURE_LEVEL_11_0};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT |
                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT hr = D3D11CreateDevice(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, feature_levels,
-        ARRAYSIZE(feature_levels), D3D11_SDK_VERSION, &device, nullptr,
-        &context);
-    if (FAILED(hr)) return false;
+
+    auto equalsIgnoreCase = [](const std::string& a,
+                               const std::string& b) -> bool {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+      }
+      return true;
+    };
+
+    ComPtr<IDXGIAdapter1> matched_adapter;
+    ComPtr<IDXGIOutput1> matched_output;
+    if (!cfg.monitor_device_name.empty()) {
+      ComPtr<IDXGIFactory1> factory;
+      if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        for (UINT ai = 0;; ++ai) {
+          ComPtr<IDXGIAdapter1> cand_adapter;
+          if (factory->EnumAdapters1(ai, &cand_adapter) ==
+              DXGI_ERROR_NOT_FOUND) {
+            break;
+          }
+          if (!cand_adapter) continue;
+          for (UINT oi = 0;; ++oi) {
+            ComPtr<IDXGIOutput> cand_output;
+            if (cand_adapter->EnumOutputs(oi, &cand_output) ==
+                DXGI_ERROR_NOT_FOUND) {
+              break;
+            }
+            if (!cand_output) continue;
+            DXGI_OUTPUT_DESC cand_desc = {};
+            if (SUCCEEDED(cand_output->GetDesc(&cand_desc))) {
+              const std::string dev_name =
+                  WideToUtf8(std::wstring(cand_desc.DeviceName));
+              if (equalsIgnoreCase(dev_name, cfg.monitor_device_name)) {
+                ComPtr<IDXGIOutput1> cand_out1;
+                if (SUCCEEDED(cand_output.As(&cand_out1)) && cand_out1) {
+                  matched_adapter = cand_adapter;
+                  matched_output = cand_out1;
+                }
+                break;
+              }
+            }
+          }
+          if (matched_output) break;
+        }
+      }
+    }
+
+    HRESULT hr = E_FAIL;
+    if (matched_adapter && matched_output) {
+      // D3D11 requires D3D_DRIVER_TYPE_UNKNOWN when an explicit adapter is
+      // passed.
+      hr = D3D11CreateDevice(
+          matched_adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags,
+          feature_levels, ARRAYSIZE(feature_levels), D3D11_SDK_VERSION,
+          &device, nullptr, &context);
+      if (SUCCEEDED(hr) && device) {
+        output1 = matched_output;
+      } else {
+        device.Reset();
+        context.Reset();
+        output1.Reset();
+      }
+    }
+
+    if (!device) {
+      hr = D3D11CreateDevice(
+          nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, feature_levels,
+          ARRAYSIZE(feature_levels), D3D11_SDK_VERSION, &device, nullptr,
+          &context);
+      if (FAILED(hr)) return false;
+
+      // 2. Get primary monitor IDXGIOutput1.
+      ComPtr<IDXGIDevice> dxgi_device;
+      ComPtr<IDXGIAdapter> adapter;
+      ComPtr<IDXGIOutput> output;
+      if (FAILED(device.As(&dxgi_device)) ||
+          FAILED(dxgi_device->GetAdapter(&adapter)) ||
+          FAILED(adapter->EnumOutputs(0, &output)) ||
+          FAILED(output.As(&output1))) {
+        return false;
+      }
+    }
 
     ComPtr<ID3D10Multithread> mt;
     if (SUCCEEDED(device.As(&mt)) && mt) {
       mt->SetMultithreadProtected(TRUE);
-    }
-
-    // 2. Get primary monitor IDXGIOutput1 & Desktop Duplication.
-    ComPtr<IDXGIDevice> dxgi_device;
-    ComPtr<IDXGIAdapter> adapter;
-    ComPtr<IDXGIOutput> output;
-    if (FAILED(device.As(&dxgi_device)) ||
-        FAILED(dxgi_device->GetAdapter(&adapter)) ||
-        FAILED(adapter->EnumOutputs(0, &output)) ||
-        FAILED(output.As(&output1))) {
-      return false;
     }
 
     DXGI_OUTPUT_DESC out_desc = {};

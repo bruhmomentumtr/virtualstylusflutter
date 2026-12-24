@@ -134,6 +134,96 @@ bool ContainsSlot(const std::vector<int>& slots, int target) {
   return std::find(slots.begin(), slots.end(), target) != slots.end();
 }
 
+bool IsExtendedVirtualKey(WORD vk) {
+  switch (vk) {
+    case VK_INSERT:
+    case VK_DELETE:
+    case VK_HOME:
+    case VK_END:
+    case VK_PRIOR:
+    case VK_NEXT:
+    case VK_LEFT:
+    case VK_UP:
+    case VK_RIGHT:
+    case VK_DOWN:
+    case VK_RCONTROL:
+    case VK_RMENU:
+    case VK_LWIN:
+    case VK_RWIN:
+    case VK_DIVIDE:
+    case VK_NUMLOCK:
+    case VK_SNAPSHOT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+struct MonitorDesc {
+  std::string device_name;
+  std::string friendly_name;
+  LONG left = 0;
+  LONG top = 0;
+  LONG width = 1920;
+  LONG height = 1080;
+  int hz = 60;
+  bool is_primary = false;
+};
+
+BOOL CALLBACK EnumMonitorsProc(HMONITOR hMonitor,
+                               HDC /*hdcMonitor*/,
+                               LPRECT /*lprcMonitor*/,
+                               LPARAM dwData) {
+  auto* list = reinterpret_cast<std::vector<MonitorDesc>*>(dwData);
+  if (!list) return FALSE;
+
+  MONITORINFOEXW mi = {};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(hMonitor, &mi)) {
+    return TRUE;
+  }
+
+  MonitorDesc desc;
+  desc.device_name = WideToUtf8Local(std::wstring(mi.szDevice));
+  desc.left = mi.rcMonitor.left;
+  desc.top = mi.rcMonitor.top;
+  desc.width = mi.rcMonitor.right - mi.rcMonitor.left;
+  desc.height = mi.rcMonitor.bottom - mi.rcMonitor.top;
+  desc.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+  DEVMODEW dm = {};
+  dm.dmSize = sizeof(dm);
+  if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+      dm.dmDisplayFrequency > 1) {
+    desc.hz = static_cast<int>(dm.dmDisplayFrequency);
+  }
+
+  DISPLAY_DEVICEW dd = {};
+  dd.cb = sizeof(dd);
+  if (EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0) &&
+      dd.DeviceString[0] != L'\0') {
+    desc.friendly_name = WideToUtf8Local(std::wstring(dd.DeviceString));
+  }
+
+  if (desc.width > 0 && desc.height > 0) {
+    list->push_back(std::move(desc));
+  }
+  return TRUE;
+}
+
+std::vector<MonitorDesc> EnumMonitors() {
+  std::vector<MonitorDesc> monitors;
+  EnumDisplayMonitors(nullptr, nullptr, EnumMonitorsProc,
+                      reinterpret_cast<LPARAM>(&monitors));
+  std::sort(monitors.begin(), monitors.end(),
+            [](const MonitorDesc& a, const MonitorDesc& b) {
+              if (a.is_primary != b.is_primary) return a.is_primary;
+              if (a.left != b.left) return a.left < b.left;
+              return a.top < b.top;
+            });
+  return monitors;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -141,10 +231,32 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 
 FlutterWindow::~FlutterWindow() {}
 
+void FlutterWindow::GetActiveMonitorRect(LONG* origin_x,
+                                         LONG* origin_y,
+                                         LONG* width,
+                                         LONG* height) const {
+  if (has_target_monitor_ && target_monitor_width_ > 0 &&
+      target_monitor_height_ > 0) {
+    *origin_x = target_monitor_left_;
+    *origin_y = target_monitor_top_;
+    *width = target_monitor_width_;
+    *height = target_monitor_height_;
+    return;
+  }
+  *origin_x = 0;
+  *origin_y = 0;
+  LONG w = static_cast<LONG>(GetSystemMetrics(SM_CXSCREEN));
+  LONG h = static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN));
+  *width = w > 0 ? w : 1920;
+  *height = h > 0 ? h : 1080;
+}
+
 POINTER_TYPE_INFO FlutterWindow::MakeTouchPointerInfo(int slot,
                                                       LONG x,
                                                       LONG y,
                                                       DWORD flags,
+                                                      LONG origin_x,
+                                                      LONG origin_y,
                                                       LONG screen_width,
                                                       LONG screen_height) {
   POINTER_TYPE_INFO info = {};
@@ -160,10 +272,10 @@ POINTER_TYPE_INFO FlutterWindow::MakeTouchPointerInfo(int slot,
   info.touchInfo.touchFlags = TOUCH_FLAG_NONE;
   info.touchInfo.touchMask = TOUCH_MASK_CONTACTAREA;
   constexpr LONG kContactRadius = 2;
-  LONG left = (std::max)(LONG{0}, x - kContactRadius);
-  LONG top = (std::max)(LONG{0}, y - kContactRadius);
-  LONG right = (std::min)(screen_width, x + kContactRadius);
-  LONG bottom = (std::min)(screen_height, y + kContactRadius);
+  LONG left = (std::max)(origin_x, x - kContactRadius);
+  LONG top = (std::max)(origin_y, y - kContactRadius);
+  LONG right = (std::min)(origin_x + screen_width, x + kContactRadius);
+  LONG bottom = (std::min)(origin_y + screen_height, y + kContactRadius);
   if (right <= left) right = left + 1;
   if (bottom <= top) bottom = top + 1;
   info.touchInfo.rcContact.left = left;
@@ -179,6 +291,8 @@ bool FlutterWindow::HandleTouchEvent(int action,
                                      LONG y,
                                      int active_touch_mask,
                                      int sequence,
+                                     LONG origin_x,
+                                     LONG origin_y,
                                      LONG screen_width,
                                      LONG screen_height) {
   if (touch_device_ == nullptr) {
@@ -261,7 +375,8 @@ bool FlutterWindow::HandleTouchEvent(int action,
       // On UP/CANCEL Windows requires ptPixelLocation to match the last
       // reported contact position.
       frame.push_back(MakeTouchPointerInfo(
-          id, contact.x, contact.y, flags, screen_width, screen_height));
+          id, contact.x, contact.y, flags, origin_x, origin_y,
+          screen_width, screen_height));
     }
 
     BOOL ok = InjectSyntheticPointerInput(
@@ -321,7 +436,8 @@ bool FlutterWindow::HandleTouchEvent(int action,
                               ? kTouchUpFlags
                               : kTouchUpdateFlags;
       frame.push_back(MakeTouchPointerInfo(
-          id, contact.x, contact.y, flags, screen_width, screen_height));
+          id, contact.x, contact.y, flags, origin_x, origin_y,
+          screen_width, screen_height));
     }
 
     BOOL ok = InjectSyntheticPointerInput(
@@ -348,7 +464,8 @@ bool FlutterWindow::HandleTouchEvent(int action,
                               ? kTouchUpFlags
                               : kTouchUpdateFlags;
       release_frame.push_back(MakeTouchPointerInfo(
-          id, contact.x, contact.y, flags, screen_width, screen_height));
+          id, contact.x, contact.y, flags, origin_x, origin_y,
+          screen_width, screen_height));
     }
     InjectSyntheticPointerInput(
         touch_device_, release_frame.data(),
@@ -377,7 +494,8 @@ bool FlutterWindow::HandleTouchEvent(int action,
       flags = kTouchUpFlags;
     }
     frame.push_back(MakeTouchPointerInfo(
-        id, contact.x, contact.y, flags, screen_width, screen_height));
+        id, contact.x, contact.y, flags, origin_x, origin_y,
+        screen_width, screen_height));
   }
 
   BOOL ok = InjectSyntheticPointerInput(
@@ -391,17 +509,15 @@ bool FlutterWindow::HandleTouchEvent(int action,
 
 void FlutterWindow::ClearAllTouches() {
   if (touch_device_ != nullptr && !active_touches_.empty()) {
-    LONG screen_width = static_cast<LONG>(GetSystemMetrics(SM_CXSCREEN));
-    LONG screen_height = static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN));
-    if (screen_width <= 0) screen_width = 1920;
-    if (screen_height <= 0) screen_height = 1080;
+    LONG origin_x = 0, origin_y = 0, screen_width = 1920, screen_height = 1080;
+    GetActiveMonitorRect(&origin_x, &origin_y, &screen_width, &screen_height);
 
     std::vector<POINTER_TYPE_INFO> frame;
     frame.reserve(active_touches_.size());
     for (const auto& entry : active_touches_) {
       frame.push_back(MakeTouchPointerInfo(
           entry.first, entry.second.x, entry.second.y, kTouchUpFlags,
-          screen_width, screen_height));
+          origin_x, origin_y, screen_width, screen_height));
     }
     InjectSyntheticPointerInput(
         touch_device_, frame.data(), static_cast<UINT32>(frame.size()));
@@ -471,6 +587,64 @@ bool FlutterWindow::OnCreate() {
           result->Success();
           return;
         }
+        if (call.method_name() == "getMonitors") {
+          const auto monitors = EnumMonitors();
+          flutter::EncodableList list;
+          for (size_t i = 0; i < monitors.size(); ++i) {
+            const auto& m = monitors[i];
+            flutter::EncodableMap entry;
+            entry[flutter::EncodableValue("index")] =
+                flutter::EncodableValue(static_cast<int>(i));
+            entry[flutter::EncodableValue("deviceName")] =
+                flutter::EncodableValue(m.device_name);
+            entry[flutter::EncodableValue("friendlyName")] =
+                flutter::EncodableValue(m.friendly_name);
+            entry[flutter::EncodableValue("left")] =
+                flutter::EncodableValue(static_cast<int>(m.left));
+            entry[flutter::EncodableValue("top")] =
+                flutter::EncodableValue(static_cast<int>(m.top));
+            entry[flutter::EncodableValue("width")] =
+                flutter::EncodableValue(static_cast<int>(m.width));
+            entry[flutter::EncodableValue("height")] =
+                flutter::EncodableValue(static_cast<int>(m.height));
+            entry[flutter::EncodableValue("hz")] =
+                flutter::EncodableValue(m.hz);
+            entry[flutter::EncodableValue("isPrimary")] =
+                flutter::EncodableValue(m.is_primary);
+            list.push_back(flutter::EncodableValue(entry));
+          }
+          result->Success(flutter::EncodableValue(list));
+          return;
+        }
+        if (call.method_name() == "setTargetMonitor") {
+          const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+          ClearAllTouches();
+          if (!args) {
+            has_target_monitor_ = false;
+            result->Success();
+            return;
+          }
+          auto readInt = [&](const char* key, int def) -> int {
+            auto it = args->find(flutter::EncodableValue(key));
+            if (it != args->end()) {
+              if (const auto* v = std::get_if<int>(&it->second)) return *v;
+            }
+            return def;
+          };
+          int w = readInt("width", 0);
+          int h = readInt("height", 0);
+          if (w > 0 && h > 0) {
+            target_monitor_left_ = static_cast<LONG>(readInt("left", 0));
+            target_monitor_top_ = static_cast<LONG>(readInt("top", 0));
+            target_monitor_width_ = static_cast<LONG>(w);
+            target_monitor_height_ = static_cast<LONG>(h);
+            has_target_monitor_ = true;
+          } else {
+            has_target_monitor_ = false;
+          }
+          result->Success();
+          return;
+        }
         if (call.method_name() == "getDisplayRefreshRate") {
           DEVMODEW dm = {};
           dm.dmSize = sizeof(dm);
@@ -535,10 +709,20 @@ bool FlutterWindow::OnCreate() {
               }
               return def;
             };
+            auto readString = [&](const char* key) -> std::string {
+              auto it = args->find(flutter::EncodableValue(key));
+              if (it != args->end()) {
+                if (const auto* v = std::get_if<std::string>(&it->second)) {
+                  return *v;
+                }
+              }
+              return {};
+            };
             cfg.use_hevc = readBool("useHevc", false);
             cfg.target_height = readInt("targetHeight", 0);
             cfg.fps = readInt("fps", 60);
             cfg.max_mbps = readInt("maxMbps", 12);
+            cfg.monitor_device_name = readString("monitorDeviceName");
             port = readInt("port", 4002);
           }
           if (call.method_name() == "startHwStream") {
@@ -625,7 +809,11 @@ bool FlutterWindow::OnCreate() {
               inputs[numInputs].ki.wVk = vk;
               inputs[numInputs].ki.wScan =
                   static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-              inputs[numInputs].ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+              DWORD flags = keyUp ? KEYEVENTF_KEYUP : 0;
+              if (IsExtendedVirtualKey(vk)) {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+              }
+              inputs[numInputs].ki.dwFlags = flags;
               numInputs++;
             };
 
@@ -659,19 +847,17 @@ bool FlutterWindow::OnCreate() {
           // Defaults to stylus so older clients (that don't send "kind") still work.
           int kind = getOptionalInt("kind", 1);
 
-          LONG screenWidth = static_cast<LONG>(GetSystemMetrics(SM_CXSCREEN));
-          LONG screenHeight = static_cast<LONG>(GetSystemMetrics(SM_CYSCREEN));
-          if (screenWidth <= 0) screenWidth = 1920;
-          if (screenHeight <= 0) screenHeight = 1080;
+          LONG originX = 0, originY = 0, screenWidth = 1920, screenHeight = 1080;
+          GetActiveMonitorRect(&originX, &originY, &screenWidth, &screenHeight);
 
           LONG px = std::clamp(
-              static_cast<LONG>(x * static_cast<double>(screenWidth)),
-              LONG{0},
-              (std::max)(LONG{0}, screenWidth - 1));
+              originX + static_cast<LONG>(x * static_cast<double>(screenWidth)),
+              originX,
+              originX + (std::max)(LONG{0}, screenWidth - 1));
           LONG py = std::clamp(
-              static_cast<LONG>(y * static_cast<double>(screenHeight)),
-              LONG{0},
-              (std::max)(LONG{0}, screenHeight - 1));
+              originY + static_cast<LONG>(y * static_cast<double>(screenHeight)),
+              originY,
+              originY + (std::max)(LONG{0}, screenHeight - 1));
 
           // Multi-touch path: inject all active contacts together in one frame.
           if (kind == 0) {
@@ -681,7 +867,7 @@ bool FlutterWindow::OnCreate() {
             }
             bool ok = HandleTouchEvent(
                 action, pointerId, px, py, activeTouchMask, sequence,
-                screenWidth, screenHeight);
+                originX, originY, screenWidth, screenHeight);
             if (ok) {
               result->Success();
             } else {
@@ -691,9 +877,24 @@ bool FlutterWindow::OnCreate() {
           }
 
           // If switching to pen/stylus and Android reports no active fingers,
-          // release any lingering touch contacts cleanly.
+          // release any lingering touch contacts cleanly without cancelling
+          // an ongoing pen stroke.
           if (activeTouchMask == 0 && !active_touches_.empty()) {
-            ClearAllTouches();
+            if (touch_device_ != nullptr) {
+              std::vector<POINTER_TYPE_INFO> frame;
+              frame.reserve(active_touches_.size());
+              for (const auto& entry : active_touches_) {
+                frame.push_back(MakeTouchPointerInfo(
+                    entry.first, entry.second.x, entry.second.y, kTouchUpFlags,
+                    originX, originY, screenWidth, screenHeight));
+              }
+              InjectSyntheticPointerInput(
+                  touch_device_, frame.data(), static_cast<UINT32>(frame.size()));
+            }
+            active_touches_.clear();
+            has_touch_seq_ = false;
+            last_touch_seq_ = 0;
+            last_touch_tick_ = 0;
           }
 
           // Pen / stylus / mouse path (single contact via PT_PEN).
@@ -703,6 +904,8 @@ bool FlutterWindow::OnCreate() {
           }
 
           int penButtons = getOptionalInt("penButtons", 0);
+          int tiltX = std::clamp(getOptionalInt("tiltX", 0), -90, 90);
+          int tiltY = std::clamp(getOptionalInt("tiltY", 0), -90, 90);
           UINT32 penFlags = PEN_FLAG_NONE;
           if (kind == 2) {
             // Inverted stylus tail = eraser
@@ -748,9 +951,12 @@ bool FlutterWindow::OnCreate() {
           pointerInfo.penInfo.pointerInfo.ptPixelLocation.x = px;
           pointerInfo.penInfo.pointerInfo.ptPixelLocation.y = py;
           pointerInfo.penInfo.penFlags = penFlags;
-          pointerInfo.penInfo.penMask = PEN_MASK_PRESSURE;
+          pointerInfo.penInfo.penMask =
+              PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
           pointerInfo.penInfo.pressure = static_cast<UINT32>(
               std::clamp(pressure, 0.0, 1.0) * 1024.0);
+          pointerInfo.penInfo.tiltX = static_cast<INT32>(tiltX);
+          pointerInfo.penInfo.tiltY = static_cast<INT32>(tiltY);
 
           // Action mapping: 0=Down, 1=Move, 2=Up, 3=Cancel, 4=Hover
           if (action == 0) {
