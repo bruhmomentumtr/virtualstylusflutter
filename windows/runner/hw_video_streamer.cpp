@@ -564,30 +564,67 @@ struct HwPipeline {
     }
 
     // Best-effort BGRA textures for hardware cursor compositing.
-    D3D11_TEXTURE2D_DESC bgra_desc = {};
-    bgra_desc.Width = static_cast<UINT>(src_w);
-    bgra_desc.Height = static_cast<UINT>(src_h);
-    bgra_desc.MipLevels = 1;
-    bgra_desc.ArraySize = 1;
-    bgra_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    bgra_desc.SampleDesc.Count = 1;
-    bgra_desc.Usage = D3D11_USAGE_DEFAULT;
-    bgra_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    device->CreateTexture2D(&bgra_desc, nullptr, &bgra_desktop_tex);
-    device->CreateTexture2D(&bgra_desc, nullptr, &bgra_composed_tex);
+    // D3D11 CreateVideoProcessorInputView requires BindFlags = 0 or
+    // D3D11_BIND_RENDER_TARGET (not D3D11_BIND_SHADER_RESOURCE alone).
+    // Validate the composed texture right here during Init so frames never fail.
+    {
+      auto tryCreateCursorTextures = [&](UINT bind_flags) -> bool {
+        bgra_desktop_tex.Reset();
+        bgra_composed_tex.Reset();
+        D3D11_TEXTURE2D_DESC bgra_desc = {};
+        bgra_desc.Width = static_cast<UINT>(src_w);
+        bgra_desc.Height = static_cast<UINT>(src_h);
+        bgra_desc.MipLevels = 1;
+        bgra_desc.ArraySize = 1;
+        bgra_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        bgra_desc.SampleDesc.Count = 1;
+        bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+        bgra_desc.BindFlags = bind_flags;
+        if (FAILED(device->CreateTexture2D(&bgra_desc, nullptr,
+                                           &bgra_composed_tex)) ||
+            !bgra_composed_tex) {
+          return false;
+        }
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC test_desc = {};
+        test_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        test_desc.Texture2D.MipSlice = 0;
+        ComPtr<ID3D11VideoProcessorInputView> test_view;
+        if (FAILED(video_device->CreateVideoProcessorInputView(
+                bgra_composed_tex.Get(), vp_enum.Get(), &test_desc,
+                &test_view))) {
+          bgra_composed_tex.Reset();
+          return false;
+        }
+        bgra_desc.BindFlags = 0;
+        if (FAILED(device->CreateTexture2D(&bgra_desc, nullptr,
+                                           &bgra_desktop_tex)) ||
+            !bgra_desktop_tex) {
+          bgra_composed_tex.Reset();
+          return false;
+        }
+        return true;
+      };
 
-    D3D11_TEXTURE2D_DESC cur_desc = {};
-    cur_desc.Width = static_cast<UINT>(kMaxCursorDim);
-    cur_desc.Height = static_cast<UINT>(kMaxCursorDim);
-    cur_desc.MipLevels = 1;
-    cur_desc.ArraySize = 1;
-    cur_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    cur_desc.SampleDesc.Count = 1;
-    cur_desc.Usage = D3D11_USAGE_STAGING;
-    cur_desc.BindFlags = 0;
-    cur_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    device->CreateTexture2D(&cur_desc, nullptr, &cursor_staging_tex);
-    cursor_blend_buf.resize(static_cast<size_t>(kMaxCursorDim * kMaxCursorDim * 4));
+      if (!tryCreateCursorTextures(0)) {
+        tryCreateCursorTextures(D3D11_BIND_RENDER_TARGET);
+      }
+    }
+
+    if (bgra_desktop_tex && bgra_composed_tex) {
+      D3D11_TEXTURE2D_DESC cur_desc = {};
+      cur_desc.Width = static_cast<UINT>(kMaxCursorDim);
+      cur_desc.Height = static_cast<UINT>(kMaxCursorDim);
+      cur_desc.MipLevels = 1;
+      cur_desc.ArraySize = 1;
+      cur_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      cur_desc.SampleDesc.Count = 1;
+      cur_desc.Usage = D3D11_USAGE_STAGING;
+      cur_desc.BindFlags = 0;
+      cur_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      device->CreateTexture2D(&cur_desc, nullptr, &cursor_staging_tex);
+      cursor_blend_buf.resize(
+          static_cast<size_t>(kMaxCursorDim * kMaxCursorDim * 4));
+    }
 
     // 4. Create DXGI Device Manager for zero-copy MFT encoding.
     UINT reset_token = 0;
@@ -1240,8 +1277,8 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
 
       if (should_emit) {
         bool converted_direct = false;
+        ComPtr<ID3D11Texture2D> bgra_tex;
         if (pixels_updated) {
-          ComPtr<ID3D11Texture2D> bgra_tex;
           if (SUCCEEDED(desktop_res.As(&bgra_tex)) && bgra_tex) {
             D3D11_TEXTURE2D_DESC td = {};
             bgra_tex->GetDesc(&td);
@@ -1253,7 +1290,7 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
                                              bgra_tex.Get());
               pipeline.has_bgra_desktop = true;
             } else {
-              // HDR / non-BGRA fallback: convert directly without cursor copy.
+              // HDR / non-BGRA / no cursor tex fallback: convert directly.
               pipeline.has_bgra_desktop = false;
               converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
               if (converted) have_initial_frame = true;
@@ -1265,6 +1302,14 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
           pipeline.CompositeCursorOntoComposedTex();
           converted =
               pipeline.ConvertBgraToNv12(pipeline.bgra_composed_tex.Get());
+          if (!converted && bgra_tex) {
+            // Runtime safety fallback: disable cursor compositing and convert
+            // the raw DXGI desktop surface directly so video never stalls.
+            pipeline.bgra_composed_tex.Reset();
+            pipeline.bgra_desktop_tex.Reset();
+            pipeline.has_bgra_desktop = false;
+            converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
+          }
           if (converted) have_initial_frame = true;
         }
       }

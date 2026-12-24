@@ -219,6 +219,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
   String? _connectedHostIp;
   StreamQualityMode _qualityMode = StreamQualityMode.balanced;
   ManualStreamSettings _manualSettings = const ManualStreamSettings();
+  int _qualityUpdatedAt = 0;
+  Timer? _qualitySendTimer;
+  VoidCallback? _refreshQualityDialog;
   VideoCodecPreference _videoCodec = VideoCodecPreference.auto;
   Map<VideoCodecPreference, CodecCapability> _pcCodecCapabilities = {};
   Map<VideoCodecPreference, CodecCapability> _tabletCodecCapabilities = {};
@@ -493,6 +496,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       'type': 'tablet_codec_capabilities',
       'tabletHz': _tabletRefreshRate,
       'mirrorEnabled': _mirrorScreen,
+      'qualityMode': _qualityMode.name,
+      'manual': _manualSettings.toMap(),
+      'qualityUpdatedAt': _qualityUpdatedAt,
       'capabilities': serialized,
     });
   }
@@ -509,6 +515,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
     final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
+    final savedQualityTs = prefs.getInt('qualityUpdatedAt') ?? 0;
     final savedIp = prefs.getString('lastHostIp');
     if (savedIp != null && isValidIpv4(savedIp) && _ipController.text.isEmpty) {
       _ipController.text = savedIp;
@@ -520,6 +527,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
           palmRejectionModeFromName(prefs.getString('palmRejectionMode'));
       _qualityMode = streamQualityModeFromName(prefs.getString('streamQualityMode'));
       _videoCodec = videoCodecPreferenceFromName(prefs.getString('videoCodecPreference'));
+      _qualityUpdatedAt = savedQualityTs;
       _manualSettings = ManualStreamSettings(
         targetHeight: savedHeight < 0 ? 0 : savedHeight,
         fps: savedFps.clamp(15, kMaxSupportedFps),
@@ -543,6 +551,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     await prefs.setInt('manualTargetHeight', _manualSettings.targetHeight);
     await prefs.setInt('manualFps', _manualSettings.fps);
     await prefs.setInt('manualMaxMbps', _manualSettings.maxMbps);
+    await prefs.setInt('qualityUpdatedAt', _qualityUpdatedAt);
     final encoded = jsonEncode(_shortcuts.map((e) => e.toMap()).toList());
     await prefs.setString('shortcuts', encoded);
   }
@@ -555,6 +564,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       _releaseActiveTouchesOnly();
     }
     _savePrefs();
+    _refreshQualityDialog?.call();
   }
 
   Future<void> _toggleMirrorScreen(bool val) async {
@@ -586,6 +596,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       _videoCodec = codec;
     });
     _savePrefs();
+    _refreshQualityDialog?.call();
     if (notifyPeer) {
       _signaler?.sendMessage({
         'type': 'codec_mode',
@@ -598,19 +609,38 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     StreamQualityMode mode, {
     ManualStreamSettings? manual,
     bool notifyPeer = true,
+    bool markLocalEdit = true,
+    int? updatedAt,
+    bool debounceSend = false,
   }) {
     final nextManual = manual ?? _manualSettings;
+    final nextTs = markLocalEdit
+        ? DateTime.now().millisecondsSinceEpoch
+        : (updatedAt ?? _qualityUpdatedAt);
     setState(() {
       _qualityMode = mode;
       _manualSettings = nextManual;
+      _qualityUpdatedAt = nextTs;
     });
     _savePrefs();
+    _refreshQualityDialog?.call();
+    _qualitySendTimer?.cancel();
+    _qualitySendTimer = null;
     if (notifyPeer) {
-      _signaler?.sendMessage({
-        'type': 'quality_mode',
-        'mode': mode.name,
-        'manual': nextManual.toMap(),
-      });
+      void sendNow() {
+        _signaler?.sendMessage({
+          'type': 'quality_mode',
+          'mode': _qualityMode.name,
+          'manual': _manualSettings.toMap(),
+          'updatedAt': _qualityUpdatedAt,
+        });
+      }
+
+      if (debounceSend) {
+        _qualitySendTimer = Timer(const Duration(milliseconds: 220), sendNow);
+      } else {
+        sendNow();
+      }
     }
   }
 
@@ -785,11 +815,6 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       port: VirtualStylusPorts.controlTcp,
       onConnect: (_) {
         _sendMirrorStateToPeer();
-        _signaler?.sendMessage({
-          'type': 'quality_mode',
-          'mode': _qualityMode.name,
-          'manual': _manualSettings.toMap(),
-        });
         _sendTabletCodecCapabilitiesToPeer();
       },
       onPingRtt: (rtt) {
@@ -936,10 +961,13 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       final manualMap = message['manual'] is Map
           ? Map<String, dynamic>.from(message['manual'] as Map)
           : null;
+      final remoteTs = (message['updatedAt'] as num?)?.toInt();
       _setQualityMode(
         mode,
         manual: manualMap != null ? ManualStreamSettings.fromMap(manualMap) : null,
         notifyPeer: false,
+        markLocalEdit: false,
+        updatedAt: remoteTs,
       );
       return;
     }
@@ -985,6 +1013,12 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
       final pcW = (message['pcWidth'] as num?)?.toInt();
       final pcH = (message['pcHeight'] as num?)?.toInt();
       final hostMirror = message['mirrorEnabled'];
+      final pcQualityModeStr = message['qualityMode'] as String?;
+      final pcManualMap = message['manual'] is Map
+          ? Map<String, dynamic>.from(message['manual'] as Map)
+          : null;
+      final pcQualityTs = (message['qualityUpdatedAt'] as num?)?.toInt() ?? 0;
+
       setState(() {
         _pcCodecCapabilities = parsed;
         if (pcHz != null && pcHz >= 30) {
@@ -1001,6 +1035,27 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
           _videoCodec = videoCodecPreferenceFromName(pcCodec);
         }
       });
+
+      if (pcQualityModeStr != null && pcQualityTs >= _qualityUpdatedAt) {
+        _setQualityMode(
+          streamQualityModeFromName(pcQualityModeStr),
+          manual: pcManualMap != null
+              ? ManualStreamSettings.fromMap(pcManualMap)
+              : null,
+          notifyPeer: false,
+          markLocalEdit: false,
+          updatedAt: pcQualityTs,
+        );
+      } else if (_qualityUpdatedAt > pcQualityTs) {
+        _signaler?.sendMessage({
+          'type': 'quality_mode',
+          'mode': _qualityMode.name,
+          'manual': _manualSettings.toMap(),
+          'updatedAt': _qualityUpdatedAt,
+        });
+      }
+
+      _refreshQualityDialog?.call();
       if (hostMirror == false) {
         _releaseActiveTouchesOnly();
         await _stopVideoOnly();
@@ -1621,10 +1676,6 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
   }
 
   void _showQualityDialog() {
-    StreamQualityMode dialogMode = _qualityMode;
-    ManualStreamSettings dialogManual = _manualSettings;
-    VideoCodecPreference dialogCodec = _videoCodec;
-    PalmRejectionMode dialogPalm = _palmRejectionMode;
     String? liveStats;
     Timer? dialogStatsTimer;
 
@@ -1636,6 +1687,11 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
           title: const Text('Yayın & Kalem Ayarları', style: TextStyle(color: Colors.white)),
           content: StatefulBuilder(
             builder: (context, setDialogState) {
+              _refreshQualityDialog = () {
+                if (context.mounted) {
+                  setDialogState(() {});
+                }
+              };
               dialogStatsTimer ??= Timer.periodic(const Duration(seconds: 1), (_) async {
                 if (_usingNativeHwStream) {
                   try {
@@ -1661,8 +1717,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                   setDialogState(() => liveStats = s);
                 }
               });
-              final resolved = dialogMode.resolveConfig(
-                manual: dialogManual,
+              final resolved = _qualityMode.resolveConfig(
+                manual: _manualSettings,
+                sourceHeight: _pcScreenHeight > 0 ? _pcScreenHeight : 1080,
                 maxDisplayHz: _effectiveMaxHz,
               );
               final pingText = _pingRttMs != null ? 'Ping: ${_pingRttMs!} ms' : null;
@@ -1692,7 +1749,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                       spacing: 6,
                       runSpacing: 6,
                       children: StreamQualityMode.values.map((mode) {
-                        final selected = dialogMode == mode;
+                        final selected = _qualityMode == mode;
                         return ChoiceChip(
                           label: Text(mode.config.label, style: const TextStyle(fontSize: 12)),
                           selected: selected,
@@ -1701,8 +1758,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                           labelStyle: TextStyle(color: selected ? Colors.white : Colors.white70),
                           side: BorderSide.none,
                           onSelected: (_) {
-                            setDialogState(() => dialogMode = mode);
-                            _setQualityMode(mode, manual: dialogManual);
+                            _setQualityMode(mode, manual: _manualSettings);
                           },
                         );
                       }).toList(),
@@ -1712,29 +1768,33 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
                       resolved.description,
                       style: const TextStyle(color: Colors.white54, fontSize: 12),
                     ),
-                    if (dialogMode == StreamQualityMode.manual) ...[
+                    if (_qualityMode == StreamQualityMode.manual) ...[
                       const SizedBox(height: 14),
                       _buildManualControls(
-                        current: dialogManual,
+                        current: _manualSettings,
                         onChanged: (updated) {
-                          setDialogState(() => dialogManual = updated);
-                          _setQualityMode(StreamQualityMode.manual, manual: updated);
+                          final bitrateOnly =
+                              updated.targetHeight == _manualSettings.targetHeight &&
+                                  updated.fps == _manualSettings.fps;
+                          _setQualityMode(
+                            StreamQualityMode.manual,
+                            manual: updated,
+                            debounceSend: bitrateOnly,
+                          );
                         },
                       ),
                     ],
                     const SizedBox(height: 16),
                     _buildCodecSelector(
-                      selectedCodec: dialogCodec,
+                      selectedCodec: _videoCodec,
                       onSelected: (codec) {
-                        setDialogState(() => dialogCodec = codec);
                         _setVideoCodec(codec);
                       },
                     ),
                     const SizedBox(height: 16),
                     _buildPalmRejectionSelector(
-                      selectedMode: dialogPalm,
+                      selectedMode: _palmRejectionMode,
                       onSelected: (mode) {
-                        setDialogState(() => dialogPalm = mode);
                         _setPalmRejectionMode(mode);
                       },
                     ),
@@ -1752,6 +1812,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
         );
       },
     ).whenComplete(() {
+      _refreshQualityDialog = null;
       dialogStatsTimer?.cancel();
     });
   }
@@ -2556,6 +2617,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
     _manualDisconnect = true;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
+    _qualitySendTimer?.cancel();
+    _qualitySendTimer = null;
+    _refreshQualityDialog = null;
     WidgetsBinding.instance.removeObserver(this);
     _setKeepScreenOn(false);
     _disposeQrController();

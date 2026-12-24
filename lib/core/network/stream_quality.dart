@@ -555,40 +555,65 @@ Future<void> applyVideoSenderParameters(
     final senders = await pc.getSenders();
     for (final sender in senders) {
       if (sender.track?.kind != 'video') continue;
-      final params = sender.parameters;
-      final encodings = params.encodings;
-      if (encodings == null || encodings.isEmpty) {
-        params.encodings = [
-          RTCRtpEncoding(
-            active: true,
-            maxBitrate: cfg.maxBitrateKbps * 1000,
-            minBitrate: cfg.minBitrateKbps * 1000,
-            maxFramerate: cfg.maxFramerate,
-            numTemporalLayers: 1,
-            scaleResolutionDownBy: cfg.scaleResolutionDownBy,
-            priority: RTCPriorityType.high,
-            networkPriority: RTCPriorityType.high,
-          ),
-        ];
-      } else {
-        for (final enc in encodings) {
-          enc.active = true;
-          enc.maxBitrate = cfg.maxBitrateKbps * 1000;
-          enc.minBitrate = cfg.minBitrateKbps * 1000;
-          enc.maxFramerate = cfg.maxFramerate;
-          enc.numTemporalLayers = 1;
-          enc.scaleResolutionDownBy = cfg.scaleResolutionDownBy;
-          enc.priority = RTCPriorityType.high;
-          enc.networkPriority = RTCPriorityType.high;
+      try {
+        final params = sender.parameters;
+        final encodings = params.encodings;
+        if (encodings == null || encodings.isEmpty) {
+          params.encodings = [
+            RTCRtpEncoding(
+              active: true,
+              maxBitrate: cfg.maxBitrateKbps * 1000,
+              minBitrate: cfg.minBitrateKbps * 1000,
+              maxFramerate: cfg.maxFramerate,
+              numTemporalLayers: 1,
+              scaleResolutionDownBy: cfg.scaleResolutionDownBy,
+              priority: RTCPriorityType.high,
+              networkPriority: RTCPriorityType.high,
+            ),
+          ];
+        } else {
+          for (final enc in encodings) {
+            enc.active = true;
+            enc.maxBitrate = cfg.maxBitrateKbps * 1000;
+            enc.minBitrate = cfg.minBitrateKbps * 1000;
+            enc.maxFramerate = cfg.maxFramerate;
+            enc.numTemporalLayers = 1;
+            enc.scaleResolutionDownBy = cfg.scaleResolutionDownBy;
+            enc.priority = RTCPriorityType.high;
+            enc.networkPriority = RTCPriorityType.high;
+          }
         }
+        params.degradationPreference = cfg.degradationPreference;
+        await sender.setParameters(params);
+      } catch (_) {
+        // Fallback: libwebrtc desktop screen senders may reject minBitrate,
+        // numTemporalLayers, or priority; retry with core resolution/bitrate fields.
+        try {
+          final safeParams = sender.parameters;
+          final encodings = safeParams.encodings;
+          if (encodings == null || encodings.isEmpty) {
+            safeParams.encodings = [
+              RTCRtpEncoding(
+                active: true,
+                maxBitrate: cfg.maxBitrateKbps * 1000,
+                maxFramerate: cfg.maxFramerate,
+                scaleResolutionDownBy: cfg.scaleResolutionDownBy,
+              ),
+            ];
+          } else {
+            for (final enc in encodings) {
+              enc.active = true;
+              enc.maxBitrate = cfg.maxBitrateKbps * 1000;
+              enc.maxFramerate = cfg.maxFramerate;
+              enc.scaleResolutionDownBy = cfg.scaleResolutionDownBy;
+            }
+          }
+          safeParams.degradationPreference = cfg.degradationPreference;
+          await sender.setParameters(safeParams);
+        } catch (_) {}
       }
-      params.degradationPreference = cfg.degradationPreference;
-      await sender.setParameters(params);
     }
-  } catch (_) {
-    // Some platform builds may ignore individual RTP parameters; SDP hints
-    // still ensure fast ramp-up and high bitrate.
-  }
+  } catch (_) {}
 }
 
 /// Reads a concise human-readable live video stats summary from WebRTC

@@ -82,6 +82,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   Timer? _handshakeStartTimer;
   StreamQualityMode _qualityMode = StreamQualityMode.balanced;
   ManualStreamSettings _manualSettings = const ManualStreamSettings();
+  int _qualityUpdatedAt = 0;
+  Timer? _qualityApplyTimer;
   VideoCodecPreference _videoCodec = VideoCodecPreference.auto;
   Map<VideoCodecPreference, CodecCapability> _codecCapabilities = {};
   Map<VideoCodecPreference, CodecCapability> _tabletCodecCapabilities = {};
@@ -701,6 +703,9 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     _signaler?.sendMessage({
       'type': 'codec_capabilities',
       'codec': _videoCodec.name,
+      'qualityMode': _qualityMode.name,
+      'manual': _manualSettings.toMap(),
+      'qualityUpdatedAt': _qualityUpdatedAt,
       'pcHz': _pcRefreshRate,
       'pcWidth': _captureSourceWidth,
       'pcHeight': _captureSourceHeight,
@@ -726,6 +731,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     final savedHeight = prefs.getInt('manualTargetHeight') ?? 1080;
     final savedFps = prefs.getInt('manualFps') ?? 60;
     final savedMbps = prefs.getInt('manualMaxMbps') ?? 25;
+    final savedQualityTs = prefs.getInt('qualityUpdatedAt') ?? 0;
     final savedMirror = prefs.getBool('enableScreenMirroring') ?? true;
     final savedAdapter = prefs.getString('preferredAdapterName');
     final savedMonitor = prefs.getString('preferredMonitorDeviceName');
@@ -736,6 +742,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         _selectedMonitorDeviceName = savedMonitor;
         _qualityMode = streamQualityModeFromName(savedMode);
         _videoCodec = videoCodecPreferenceFromName(savedCodec);
+        _qualityUpdatedAt = savedQualityTs;
         _manualSettings = ManualStreamSettings(
           targetHeight: savedHeight < 0 ? 0 : savedHeight,
           fps: savedFps.clamp(15, kMaxSupportedFps),
@@ -782,28 +789,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     }
   }
 
-  Future<void> _setQualityMode(
-    StreamQualityMode mode, {
-    ManualStreamSettings? manual,
-    bool notifyPeer = true,
-  }) async {
-    final nextManual = manual ?? _manualSettings;
-    if (mounted) {
-      setState(() {
-        _qualityMode = mode;
-        _manualSettings = nextManual;
-      });
-    } else {
-      _qualityMode = mode;
-      _manualSettings = nextManual;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('streamQualityMode', mode.name);
-    await prefs.setInt('manualTargetHeight', nextManual.targetHeight);
-    await prefs.setInt('manualFps', nextManual.fps);
-    await prefs.setInt('manualMaxMbps', nextManual.maxMbps);
-
+  Future<void> _applyActiveQualityToPipeline({required bool notifyPeer}) async {
     if (_isMirroringActive && _usingNativeHwStream) {
       try {
         await _updateHwStreamNative();
@@ -821,10 +807,53 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     if (notifyPeer && _connectedIp != null) {
       _signaler?.sendMessage({
         'type': 'quality_mode',
-        'mode': mode.name,
-        'manual': nextManual.toMap(),
+        'mode': _qualityMode.name,
+        'manual': _manualSettings.toMap(),
+        'updatedAt': _qualityUpdatedAt,
       });
     }
+  }
+
+  Future<void> _setQualityMode(
+    StreamQualityMode mode, {
+    ManualStreamSettings? manual,
+    bool notifyPeer = true,
+    int? updatedAt,
+    bool debounceApply = false,
+  }) async {
+    final nextManual = manual ?? _manualSettings;
+    final nextTs = notifyPeer
+        ? DateTime.now().millisecondsSinceEpoch
+        : (updatedAt ?? _qualityUpdatedAt);
+    if (mounted) {
+      setState(() {
+        _qualityMode = mode;
+        _manualSettings = nextManual;
+        _qualityUpdatedAt = nextTs;
+      });
+    } else {
+      _qualityMode = mode;
+      _manualSettings = nextManual;
+      _qualityUpdatedAt = nextTs;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('streamQualityMode', mode.name);
+    await prefs.setInt('manualTargetHeight', nextManual.targetHeight);
+    await prefs.setInt('manualFps', nextManual.fps);
+    await prefs.setInt('manualMaxMbps', nextManual.maxMbps);
+    await prefs.setInt('qualityUpdatedAt', nextTs);
+
+    _qualityApplyTimer?.cancel();
+    _qualityApplyTimer = null;
+    if (debounceApply) {
+      _qualityApplyTimer = Timer(const Duration(milliseconds: 220), () {
+        _applyActiveQualityToPipeline(notifyPeer: notifyPeer);
+      });
+      return;
+    }
+
+    await _applyActiveQualityToPipeline(notifyPeer: notifyPeer);
   }
 
   Future<void> _initServer() async {
@@ -1121,10 +1150,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       final manualMap = message['manual'] is Map
           ? Map<String, dynamic>.from(message['manual'] as Map)
           : null;
+      final remoteTs = (message['updatedAt'] as num?)?.toInt();
       await _setQualityMode(
         mode,
         manual: manualMap != null ? ManualStreamSettings.fromMap(manualMap) : null,
         notifyPeer: false,
+        updatedAt: remoteTs,
       );
       return;
     }
@@ -1147,6 +1178,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       }
       final tabHz = (message['tabletHz'] as num?)?.toInt();
       final peerMirror = message['mirrorEnabled'];
+      final tabQualityModeStr = message['qualityMode'] as String?;
+      final tabManualMap = message['manual'] is Map
+          ? Map<String, dynamic>.from(message['manual'] as Map)
+          : null;
+      final tabQualityTs = (message['qualityUpdatedAt'] as num?)?.toInt() ?? 0;
+
       if (mounted) {
         setState(() {
           _tabletCodecCapabilities = parsed;
@@ -1166,6 +1203,27 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
           _peerMirrorEnabled = peerMirror;
         }
       }
+
+      // Sync quality/resolution cleanly: whichever device was adjusted more
+      // recently wins; otherwise push PC's current quality to Android.
+      if (tabQualityModeStr != null && tabQualityTs > _qualityUpdatedAt) {
+        await _setQualityMode(
+          streamQualityModeFromName(tabQualityModeStr),
+          manual: tabManualMap != null
+              ? ManualStreamSettings.fromMap(tabManualMap)
+              : null,
+          notifyPeer: false,
+          updatedAt: tabQualityTs,
+        );
+      } else {
+        _signaler?.sendMessage({
+          'type': 'quality_mode',
+          'mode': _qualityMode.name,
+          'manual': _manualSettings.toMap(),
+          'updatedAt': _qualityUpdatedAt,
+        });
+      }
+
       // Re-evaluate pipeline now that BOTH PC and Tablet capabilities & Hz are known
       // (switches immediately to Native HW H264/H265 instead of software VP8).
       await _syncMirroringPipeline();
@@ -1220,6 +1278,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   @override
   void dispose() {
     _handshakeStartTimer?.cancel();
+    _qualityApplyTimer?.cancel();
     _discoveryResponder.stop();
     _clearTouches();
     _stopSignalingServer();
@@ -2207,6 +2266,12 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                                   onChanged: (val) => _setQualityMode(
                                     StreamQualityMode.manual,
                                     manual: _manualSettings.copyWith(maxMbps: val.round()),
+                                    debounceApply: true,
+                                  ),
+                                  onChangeEnd: (val) => _setQualityMode(
+                                    StreamQualityMode.manual,
+                                    manual: _manualSettings.copyWith(maxMbps: val.round()),
+                                    debounceApply: false,
                                   ),
                                 ),
                               ],

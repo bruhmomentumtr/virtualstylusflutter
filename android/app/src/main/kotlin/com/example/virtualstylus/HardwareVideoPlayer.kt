@@ -79,6 +79,12 @@ class HardwareVideoPlayer(
     private fun releaseCodec() {
         val c = activeCodec
         activeCodec = null
+        val dt = drainThread
+        drainThread = null
+        if (dt != null && dt !== Thread.currentThread()) {
+            dt.interrupt()
+            try { dt.join(200) } catch (_: InterruptedException) {}
+        }
         if (c != null) {
             try { c.stop() } catch (_: Exception) {}
             try { c.release() } catch (_: Exception) {}

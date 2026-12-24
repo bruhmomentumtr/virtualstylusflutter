@@ -117,6 +117,41 @@ class LinuxHwVideoStreamer {
     }
   }
 
+  static List<String> _buildEncoderArgs(
+    String encoder, {
+    required int fps,
+    required int mbps,
+  }) {
+    if (encoder.endsWith('_nvenc')) {
+      return [
+        '-c:v', encoder,
+        '-preset', 'p1',
+        '-rc', 'cbr',
+        '-b:v', '${mbps}M',
+        '-maxrate', '${mbps}M',
+        '-bufsize', '${(mbps / 2).ceil().clamp(1, 50)}M',
+        '-g', '$fps',
+        '-bf', '0',
+      ];
+    } else if (encoder.endsWith('_vaapi')) {
+      return [
+        '-c:v', encoder,
+        '-rc_mode', 'CBR',
+        '-b:v', '${mbps}M',
+        '-maxrate', '${mbps}M',
+        '-g', '$fps',
+        '-bf', '0',
+      ];
+    }
+    return [
+      '-c:v', encoder,
+      '-b:v', '${mbps}M',
+      '-maxrate', '${mbps}M',
+      '-g', '$fps',
+      '-bf', '0',
+    ];
+  }
+
   static Future<bool> _testFfmpegEncoder(
     String encoder,
     String? renderNode,
@@ -136,7 +171,8 @@ class LinuxHwVideoStreamer {
     } else {
       args.addAll(['-pix_fmt', 'yuv420p']);
     }
-    args.addAll(['-c:v', encoder, '-f', 'null', '-']);
+    args.addAll(_buildEncoderArgs(encoder, fps: 60, mbps: 8));
+    args.addAll(['-f', 'null', '-']);
 
     try {
       final proc = await Process.start('ffmpeg', args);
@@ -416,51 +452,23 @@ class LinuxHwVideoStreamer {
       '-an',
     ]);
 
-    if (encoder.endsWith('_nvenc')) {
-      final vf = (encW != srcW || encH != srcH)
-          ? 'scale=$encW:$encH,format=yuv420p'
-          : 'format=yuv420p';
-      args.addAll([
-        '-vf', vf,
-        '-c:v', encoder,
-        '-preset', 'p1',
-        '-tune', 'ull',
-        '-rc', 'cbr',
-        '-b:v', '${mbps}M',
-        '-maxrate', '${mbps}M',
-        '-bufsize', '${(mbps / 2).ceil().clamp(1, 50)}M',
-        '-g', '$fps',
-        '-bf', '0',
-        '-zerolatency', '1',
-        '-forced-idr', '1',
-      ]);
-    } else if (encoder.endsWith('_vaapi')) {
+    if (encoder.endsWith('_vaapi')) {
       final vf = (encW != srcW || encH != srcH)
           ? 'format=nv12,hwupload,scale_vaapi=w=$encW:h=$encH'
           : 'format=nv12,hwupload';
-      args.addAll([
-        '-vf', vf,
-        '-c:v', encoder,
-        '-rc_mode', 'CBR',
-        '-b:v', '${mbps}M',
-        '-maxrate', '${mbps}M',
-        '-g', '$fps',
-        '-bf', '0',
-      ]);
+      args.addAll(['-vf', vf]);
+    } else if (encoder.endsWith('_nvenc')) {
+      final vf = (encW != srcW || encH != srcH)
+          ? 'scale=$encW:$encH,format=yuv420p'
+          : 'format=yuv420p';
+      args.addAll(['-vf', vf]);
     } else {
       final vf = (encW != srcW || encH != srcH)
           ? 'scale=$encW:$encH,format=nv12'
           : 'format=nv12';
-      args.addAll([
-        '-vf', vf,
-        '-c:v', encoder,
-        '-b:v', '${mbps}M',
-        '-maxrate', '${mbps}M',
-        '-g', '$fps',
-        '-bf', '0',
-        '-look_ahead', '0',
-      ]);
+      args.addAll(['-vf', vf]);
     }
+    args.addAll(_buildEncoderArgs(encoder, fps: fps, mbps: mbps));
 
     args.addAll([
       '-flush_packets', '1',
