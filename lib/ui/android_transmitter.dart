@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui';
 import 'dart:convert';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
@@ -55,11 +56,13 @@ class AndroidTransmitterScreen extends StatefulWidget {
   State<AndroidTransmitterScreen> createState() => _AndroidTransmitterScreenState();
 }
 
-class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
+class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _ipController = TextEditingController();
   final LanDiscoveryScanner _lanScanner = const LanDiscoveryScanner();
   UdpClient? _client;
   bool _isConnected = false;
+  bool _isConnecting = false;
   bool _isScanning = false;
   bool _qrConnectLock = false;
   MobileScannerController? _scannerController;
@@ -80,6 +83,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   static const int _maxTouchContacts = 16;
   final Map<int, int> _activeTouchSlots = <int, int>{};
   int _touchSequence = 0;
+  bool _penDownActive = false;
 
   // Video Streaming (Native MediaCodec HW primary, WebRTC fallback)
   static const MethodChannel _deviceChannel = MethodChannel('com.virtualstylus/device');
@@ -173,6 +177,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _deviceChannel.setMethodCallHandler((call) async {
       if (call.method == 'onNativeVideoDimensions') {
         final args = call.arguments;
@@ -193,6 +198,65 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     _remoteRenderer.initialize();
   }
 
+  Future<void> _setKeepScreenOn(bool enabled) async {
+    try {
+      await _deviceChannel.invokeMethod('setKeepScreenOn', {
+        'enabled': enabled,
+      });
+    } catch (_) {}
+  }
+
+  void _releaseAllActivePointers() {
+    final client = _client;
+    if (client == null) {
+      _activeTouchSlots.clear();
+      _penDownActive = false;
+      return;
+    }
+    if (_activeTouchSlots.isNotEmpty) {
+      final activeSlots = _activeTouchSlots.values.toList();
+      _activeTouchSlots.clear();
+      for (final slot in activeSlots) {
+        final cancelEvent = StylusEvent(
+          action: EventAction.cancel,
+          kind: PointerKind.touch,
+          x: 0.0,
+          y: 0.0,
+          pressure: 0.0,
+          pointerId: slot,
+          activeTouchMask: 0,
+          sequence: _nextTouchSequence(),
+        );
+        client.sendEvent(cancelEvent);
+      }
+    }
+    if (_penDownActive) {
+      _penDownActive = false;
+      final penCancel = StylusEvent(
+        action: EventAction.cancel,
+        kind: PointerKind.stylus,
+        x: 0.0,
+        y: 0.0,
+        pressure: 0.0,
+        pointerId: 1,
+        activeTouchMask: 0,
+      );
+      client.sendEvent(penCancel);
+      client.sendEvent(penCancel);
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      if (_isConnected) {
+        _releaseAllActivePointers();
+      }
+    }
+  }
+
   Future<void> _startNativeVideo(int port) async {
     final hostIp = _connectedHostIp;
     if (!_isMirroringActive || hostIp == null || hostIp.isEmpty) return;
@@ -202,7 +266,9 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         'hostIp': hostIp,
         'port': port,
       });
-      if (gen != _videoGeneration || !_isMirroringActive || !_isConnected) {
+      if (gen != _videoGeneration ||
+          !_isMirroringActive ||
+          !(_isConnected || _isConnecting)) {
         await _stopNativeVideo();
         return;
       }
@@ -496,6 +562,7 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   void _connect([String? ipAddr]) async {
+    if (_isConnecting) return;
     final ip = (ipAddr ?? _ipController.text).trim();
     if (!isValidIpv4(ip)) {
       if (mounted) {
@@ -511,33 +578,62 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
 
     _disposeQrController();
     _ipController.text = ip;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('lastHostIp', ip);
+    if (mounted) {
+      setState(() {
+        _isConnecting = true;
+        _isScanning = false;
+      });
+    }
 
     _activeTouchSlots.clear();
     _touchSequence = 0;
+    _penDownActive = false;
     _connectedHostIp = ip;
     _hostMirrorEnabled = true;
 
-    // Connect UDP for Stylus Data
+    // Verify TCP 4001 control connection first so unreachable IPs never enter a
+    // broken "connected" drawing screen.
+    final connected = await _startWebRtcSignaling(ip);
+    if (!connected) {
+      _connectedHostIp = null;
+      if (mounted) {
+        setState(() {
+          _isConnecting = false;
+          _isConnected = false;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'PC\'ye bağlanılamadı ($ip:${VirtualStylusPorts.controlTcp}). PC uygulamasının açık ve aynı Wi-Fi ağında olduğundan emin olun.',
+            ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('lastHostIp', ip);
+
+    // Connect UDP 4000 for Stylus Data
     _client?.dispose();
     _client = UdpClient(targetIp: ip, port: VirtualStylusPorts.stylusUdp);
     await _client?.connect();
 
     if (mounted) {
       setState(() {
+        _isConnecting = false;
         _isConnected = true;
         _isScanning = false;
       });
     }
 
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-
-    // Connect TCP for Control/Mode Sync and WebRTC Signaling
-    _startWebRtcSignaling(ip);
+    await _setKeepScreenOn(true);
   }
 
-  Future<void> _startWebRtcSignaling(String targetIp) async {
+  Future<bool> _startWebRtcSignaling(String targetIp) async {
     _signaler?.stop();
     _signaler = WebRtcSignaler(
       port: VirtualStylusPorts.controlTcp,
@@ -551,9 +647,35 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
         _sendTabletCodecCapabilitiesToPeer();
       },
       onMessage: _handleSignalingMessage,
-      onDisconnect: _closeWebRtc,
+      onDisconnect: _handleUnexpectedDisconnect,
     );
-    await _signaler!.connect(targetIp);
+    return _signaler!.connect(targetIp);
+  }
+
+  void _handleUnexpectedDisconnect() {
+    final wasConnected = _isConnected;
+    _releaseAllActivePointers();
+    _touchSequence = 0;
+    _client?.dispose();
+    _client = null;
+    _closeWebRtc();
+    _setKeepScreenOn(false);
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    if (mounted) {
+      setState(() {
+        _isConnected = false;
+        _isConnecting = false;
+        _hostMirrorEnabled = true;
+      });
+      if (wasConnected) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('PC ile bağlantı kesildi.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
   }
 
   List<RTCIceCandidate> _remoteCandidates = [];
@@ -665,7 +787,10 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     if (type == 'offer') {
       if (!_isMirroringActive) return;
       final gen = ++_videoGeneration;
-      bool isStale() => gen != _videoGeneration || !_isMirroringActive || !_isConnected;
+      bool isStale() =>
+          gen != _videoGeneration ||
+          !_isMirroringActive ||
+          !(_isConnected || _isConnecting);
 
       if (_peerConnection != null) {
         await _peerConnection!.close();
@@ -770,31 +895,19 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   }
 
   void _disconnect() {
-    if (_client != null && _activeTouchSlots.isNotEmpty) {
-      final activeSlots = _activeTouchSlots.values.toList();
-      _activeTouchSlots.clear();
-      for (final slot in activeSlots) {
-        final cancelEvent = StylusEvent(
-          action: EventAction.cancel,
-          kind: PointerKind.touch,
-          x: 0.0,
-          y: 0.0,
-          pressure: 0.0,
-          pointerId: slot,
-          activeTouchMask: 0,
-          sequence: _nextTouchSequence(),
-        );
-        _client!.sendEvent(cancelEvent);
-      }
-    }
-    _activeTouchSlots.clear();
+    _releaseAllActivePointers();
     _touchSequence = 0;
     _client?.dispose();
+    _client = null;
     _closeWebRtc();
-    setState(() {
-      _isConnected = false;
-      _hostMirrorEnabled = true;
-    });
+    _setKeepScreenOn(false);
+    if (mounted) {
+      setState(() {
+        _isConnected = false;
+        _isConnecting = false;
+        _hostMirrorEnabled = true;
+      });
+    }
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
@@ -867,6 +980,30 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     if (event.kind == PointerDeviceKind.invertedStylus) kind = PointerKind.invertedStylus;
     if (event.kind == PointerDeviceKind.mouse) kind = PointerKind.mouse;
 
+    // Normalize stylus pressure using device-reported [pressureMin, pressureMax]
+    // so EMR/S-Pen styluses with pressureMax > 1.0 do not clip prematurely.
+    double normalizedPressure = event.pressure;
+    final pMin = event.pressureMin;
+    final pMax = event.pressureMax;
+    if (pMax > pMin && pMax > 0) {
+      normalizedPressure = ((event.pressure - pMin) / (pMax - pMin)).clamp(0.0, 1.0);
+    } else {
+      normalizedPressure = event.pressure.clamp(0.0, 1.0);
+    }
+
+    int penButtons = 0;
+    if (kind != PointerKind.touch) {
+      if ((event.buttons & kPrimaryStylusButton) != 0 ||
+          (event.buttons & kSecondaryStylusButton) != 0) {
+        penButtons |= 1;
+      }
+      if (action == EventAction.down || action == EventAction.move) {
+        _penDownActive = true;
+      } else if (action == EventAction.up || action == EventAction.cancel) {
+        _penDownActive = false;
+      }
+    }
+
     int pointerId = 1;
     int activeMask = _computeActiveTouchMask();
     int sequence = -1;
@@ -894,19 +1031,23 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
       kind: kind,
       x: x,
       y: y,
-      pressure: event.pressure,
+      pressure: normalizedPressure,
       pointerId: pointerId,
       activeTouchMask: activeMask,
       sequence: sequence,
+      penButtons: penButtons,
     );
 
     _client!.sendEvent(stylusEvent);
 
-    // When lifting the last active finger, send one redundant copy so a single
-    // dropped UDP packet cannot leave a stuck touch contact on Windows.
-    if (kind == PointerKind.touch &&
+    // Send one redundant UDP copy on stylus lift or last-finger lift so a single
+    // dropped UDP packet cannot leave pen or touch stuck down on Windows.
+    final isLastTouchLift = kind == PointerKind.touch &&
         (action == EventAction.up || action == EventAction.cancel) &&
-        activeMask == 0) {
+        activeMask == 0;
+    final isStylusLift = kind != PointerKind.touch &&
+        (action == EventAction.up || action == EventAction.cancel);
+    if (isLastTouchLift || isStylusLift) {
       _client!.sendEvent(stylusEvent);
     }
   }
@@ -1879,9 +2020,41 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
     );
   }
 
+  Future<void> _confirmDisconnect() async {
+    if (!mounted) return;
+    final shouldDisconnect = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        backgroundColor: Colors.grey[900],
+        title: const Text('Bağlantıyı Kes', style: TextStyle(color: Colors.white)),
+        content: const Text(
+          'PC ile bağlantıyı kapatmak istiyor musunuz?',
+          style: TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('İptal'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Bağlantıyı Kes', style: TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+    if (shouldDisconnect == true && mounted) {
+      _disconnect();
+    }
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _setKeepScreenOn(false);
     _disposeQrController();
+    _releaseAllActivePointers();
     _client?.dispose();
     _ipController.dispose();
     _remoteRenderer.dispose();
@@ -1892,81 +2065,97 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
   @override
   Widget build(BuildContext context) {
     if (_isConnected) {
-      return Scaffold(
-        backgroundColor: Colors.black,
-        body: SafeArea(
-          child: Row(
-            children: _shortcutsOnLeft
-                ? [_buildSidebar(), _buildCanvas()]
-                : [_buildCanvas(), _buildSidebar()],
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) {
+            _confirmDisconnect();
+          }
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: SafeArea(
+            child: Row(
+              children: _shortcutsOnLeft
+                  ? [_buildSidebar(), _buildCanvas()]
+                  : [_buildCanvas(), _buildSidebar()],
+            ),
           ),
         ),
       );
     }
 
     if (_isScanning) {
-      return Scaffold(
-        backgroundColor: Colors.black,
-        body: Stack(
-          children: [
-            MobileScanner(
-              controller: _scannerController,
-              onDetect: _handleQrDetect,
-            ),
-            Center(
-              child: Container(
-                width: 240,
-                height: 240,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: Colors.blueAccent, width: 3),
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) {
+            _closeQrScanner();
+          }
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Stack(
+            children: [
+              MobileScanner(
+                controller: _scannerController,
+                onDetect: _handleQrDetect,
+              ),
+              Center(
+                child: Container(
+                  width: 240,
+                  height: 240,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: Colors.blueAccent, width: 3),
+                  ),
                 ),
               ),
-            ),
-            SafeArea(
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    CircleAvatar(
-                      backgroundColor: Colors.black54,
-                      child: IconButton(
-                        icon: const Icon(Icons.flash_on, color: Colors.white),
-                        onPressed: () => _scannerController?.toggleTorch(),
-                        tooltip: 'Flaş',
+              SafeArea(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      CircleAvatar(
+                        backgroundColor: Colors.black54,
+                        child: IconButton(
+                          icon: const Icon(Icons.flash_on, color: Colors.white),
+                          onPressed: () => _scannerController?.toggleTorch(),
+                          tooltip: 'Flaş',
+                        ),
                       ),
-                    ),
-                    CircleAvatar(
-                      backgroundColor: Colors.black54,
-                      child: IconButton(
-                        icon: const Icon(Icons.close, color: Colors.white, size: 28),
-                        onPressed: _closeQrScanner,
-                        tooltip: 'Kapat',
+                      CircleAvatar(
+                        backgroundColor: Colors.black54,
+                        child: IconButton(
+                          icon: const Icon(Icons.close, color: Colors.white, size: 28),
+                          onPressed: _closeQrScanner,
+                          tooltip: 'Kapat',
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ),
-            Positioned(
-              left: 24,
-              right: 24,
-              bottom: 48,
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                decoration: BoxDecoration(
-                  color: Colors.black.withOpacity(0.7),
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                child: const Text(
-                  'PC ekranındaki QR kodu okutun — geçerli IPv4 algılandığında anında bağlanacaktır',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
+              Positioned(
+                left: 24,
+                right: 24,
+                bottom: 48,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withOpacity(0.7),
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: const Text(
+                    'PC ekranındaki QR kodu okutun — geçerli IPv4 algılandığında anında bağlanacaktır',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w500),
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       );
     }
@@ -2191,20 +2380,36 @@ class _AndroidTransmitterScreenState extends State<AndroidTransmitterScreen> {
                         alignment: WrapAlignment.center,
                         children: [
                           ElevatedButton.icon(
-                            onPressed: ipValid ? () => _connect() : null,
-                            icon: const Icon(Icons.wifi, color: Colors.white),
-                            label: const Text('Bağlan', style: TextStyle(fontSize: 17, color: Colors.white, fontWeight: FontWeight.bold)),
+                            onPressed: (ipValid && !_isConnecting) ? () => _connect() : null,
+                            icon: _isConnecting
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: Colors.white,
+                                    ),
+                                  )
+                                : const Icon(Icons.wifi, color: Colors.white),
+                            label: Text(
+                              _isConnecting ? 'Bağlanıyor...' : 'Bağlan',
+                              style: const TextStyle(
+                                fontSize: 17,
+                                color: Colors.white,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.blueAccent,
                               disabledBackgroundColor: Colors.white12,
                               padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 18),
                               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
-                              elevation: ipValid ? 10 : 0,
+                              elevation: (ipValid && !_isConnecting) ? 10 : 0,
                               shadowColor: Colors.blueAccent.withOpacity(0.5),
                             ),
                           ),
                           ElevatedButton.icon(
-                            onPressed: _openQrScanner,
+                            onPressed: _isConnecting ? null : _openQrScanner,
                             icon: const Icon(Icons.qr_code_scanner, color: Colors.white),
                             label: const Text('QR Tara', style: TextStyle(fontSize: 17, color: Colors.white)),
                             style: ElevatedButton.styleFrom(

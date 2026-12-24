@@ -12,6 +12,8 @@ class StylusEvent {
   final int pointerId;
   final int activeTouchMask;
   final int sequence;
+  /// Bitmask of stylus side buttons: bit 0 (1) = barrel button.
+  final int penButtons;
 
   StylusEvent({
     required this.action,
@@ -22,12 +24,13 @@ class StylusEvent {
     this.pointerId = 1,
     this.activeTouchMask = -1,
     this.sequence = -1,
+    this.penButtons = 0,
   });
 
   Uint8List toBytes() {
-    final int byteLength = sequence >= 0
-        ? 22
-        : (activeTouchMask >= 0 ? 20 : 18);
+    final int byteLength = penButtons != 0
+        ? 23
+        : (sequence >= 0 ? 22 : (activeTouchMask >= 0 ? 20 : 18));
     final data = ByteData(byteLength);
     data.setUint8(0, action.index);
     data.setUint8(1, kind.index);
@@ -43,7 +46,14 @@ class StylusEvent {
       );
     }
     if (byteLength >= 22) {
-      data.setUint16(20, sequence & 0xFFFF, Endian.little);
+      data.setUint16(
+        20,
+        sequence >= 0 ? (sequence & 0xFFFF) : 0xFFFF,
+        Endian.little,
+      );
+    }
+    if (byteLength >= 23) {
+      data.setUint8(22, penButtons & 0xFF);
     }
     return data.buffer.asUint8List();
   }
@@ -70,7 +80,14 @@ class StylusEvent {
     }
     int sequence = -1;
     if (bytes.length >= 22) {
-      sequence = data.getUint16(20, Endian.little);
+      final rawSeq = data.getUint16(20, Endian.little);
+      if (bytes.length == 22 || rawSeq != 0xFFFF) {
+        sequence = rawSeq;
+      }
+    }
+    int penButtons = 0;
+    if (bytes.length >= 23) {
+      penButtons = data.getUint8(22);
     }
     return StylusEvent(
       action: EventAction.values[actionIdx],
@@ -81,6 +98,7 @@ class StylusEvent {
       pointerId: pointerId,
       activeTouchMask: activeTouchMask,
       sequence: sequence,
+      penButtons: penButtons,
     );
   }
 }

@@ -158,6 +158,21 @@ struct HwPipeline {
   ComPtr<ID3D11VideoProcessorOutputView> nv12_out_view;
   ComPtr<ID3D11Texture2D> nv12_staging;
 
+  // Reusable BGRA textures for fast GPU-side cursor compositing (handles
+  // hardware mouse/pen cursors that DXGI omits from the desktop surface).
+  static constexpr int kMaxCursorDim = 128;
+  ComPtr<ID3D11Texture2D> bgra_desktop_tex;
+  ComPtr<ID3D11Texture2D> bgra_composed_tex;
+  ComPtr<ID3D11Texture2D> cursor_staging_tex;
+  std::vector<uint8_t> cursor_blend_buf;
+  std::vector<uint8_t> pointer_shape_buf;
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO pointer_shape_info = {};
+  bool has_bgra_desktop = false;
+  bool has_pointer_shape = false;
+  bool pointer_visible = false;
+  int pointer_x = 0;
+  int pointer_y = 0;
+
   ComPtr<IMFDXGIDeviceManager> dxgi_manager;
   ComPtr<IMFActivate> encoder_activate;
   ComPtr<IMFTransform> encoder;
@@ -198,6 +213,17 @@ struct HwPipeline {
   void Shutdown() {
     ResetEncoderOnly();
     dxgi_manager.Reset();
+    cursor_staging_tex.Reset();
+    bgra_composed_tex.Reset();
+    bgra_desktop_tex.Reset();
+    cursor_blend_buf.clear();
+    pointer_shape_buf.clear();
+    pointer_shape_info = {};
+    has_bgra_desktop = false;
+    has_pointer_shape = false;
+    pointer_visible = false;
+    pointer_x = 0;
+    pointer_y = 0;
     nv12_staging.Reset();
     nv12_out_view.Reset();
     nv12_tex.Reset();
@@ -465,6 +491,32 @@ struct HwPipeline {
       return false;
     }
 
+    // Best-effort BGRA textures for hardware cursor compositing.
+    D3D11_TEXTURE2D_DESC bgra_desc = {};
+    bgra_desc.Width = static_cast<UINT>(src_w);
+    bgra_desc.Height = static_cast<UINT>(src_h);
+    bgra_desc.MipLevels = 1;
+    bgra_desc.ArraySize = 1;
+    bgra_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    bgra_desc.SampleDesc.Count = 1;
+    bgra_desc.Usage = D3D11_USAGE_DEFAULT;
+    bgra_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    device->CreateTexture2D(&bgra_desc, nullptr, &bgra_desktop_tex);
+    device->CreateTexture2D(&bgra_desc, nullptr, &bgra_composed_tex);
+
+    D3D11_TEXTURE2D_DESC cur_desc = {};
+    cur_desc.Width = static_cast<UINT>(kMaxCursorDim);
+    cur_desc.Height = static_cast<UINT>(kMaxCursorDim);
+    cur_desc.MipLevels = 1;
+    cur_desc.ArraySize = 1;
+    cur_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    cur_desc.SampleDesc.Count = 1;
+    cur_desc.Usage = D3D11_USAGE_STAGING;
+    cur_desc.BindFlags = 0;
+    cur_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    device->CreateTexture2D(&cur_desc, nullptr, &cursor_staging_tex);
+    cursor_blend_buf.resize(static_cast<size_t>(kMaxCursorDim * kMaxCursorDim * 4));
+
     // 4. Create DXGI Device Manager for zero-copy MFT encoding.
     UINT reset_token = 0;
     if (SUCCEEDED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_manager))) {
@@ -517,6 +569,165 @@ struct HwPipeline {
     v.vt = VT_UI4;
     v.ulVal = 1;
     codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+  }
+
+  bool UpdatePointerInfo(const DXGI_OUTDUPL_FRAME_INFO& info) {
+    bool changed = false;
+    if (info.LastMouseUpdateTime.QuadPart != 0) {
+      const bool vis = (info.PointerPosition.Visible != FALSE);
+      const int nx = static_cast<int>(info.PointerPosition.Position.x);
+      const int ny = static_cast<int>(info.PointerPosition.Position.y);
+      if (vis != pointer_visible || nx != pointer_x || ny != pointer_y) {
+        changed = true;
+      }
+      pointer_visible = vis;
+      pointer_x = nx;
+      pointer_y = ny;
+    }
+
+    if (info.PointerShapeBufferSize > 0 && duplication) {
+      pointer_shape_buf.resize(info.PointerShapeBufferSize);
+      UINT required = 0;
+      HRESULT hr = duplication->GetFramePointerShape(
+          info.PointerShapeBufferSize, pointer_shape_buf.data(), &required,
+          &pointer_shape_info);
+      if (SUCCEEDED(hr)) {
+        has_pointer_shape = true;
+        changed = true;
+      } else {
+        has_pointer_shape = false;
+        pointer_shape_buf.clear();
+      }
+    }
+    return changed;
+  }
+
+  void CompositeCursorOntoComposedTex() {
+    if (!bgra_desktop_tex || !bgra_composed_tex) return;
+    context->CopyResource(bgra_composed_tex.Get(), bgra_desktop_tex.Get());
+
+    if (!pointer_visible || !has_pointer_shape || pointer_shape_buf.empty() ||
+        !cursor_staging_tex) {
+      return;
+    }
+
+    const int cur_w = static_cast<int>(pointer_shape_info.Width);
+    const int cur_h =
+        (pointer_shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME)
+            ? static_cast<int>(pointer_shape_info.Height / 2)
+            : static_cast<int>(pointer_shape_info.Height);
+    if (cur_w <= 0 || cur_h <= 0) return;
+
+    const int dst_l = (std::max)(0, pointer_x);
+    const int dst_t = (std::max)(0, pointer_y);
+    const int dst_r = (std::min)(src_w, pointer_x + cur_w);
+    const int dst_b = (std::min)(src_h, pointer_y + cur_h);
+    const int copy_w = dst_r - dst_l;
+    const int copy_h = dst_b - dst_t;
+    if (copy_w <= 0 || copy_h <= 0 || copy_w > kMaxCursorDim ||
+        copy_h > kMaxCursorDim) {
+      return;
+    }
+
+    D3D11_BOX box = {};
+    box.left = static_cast<UINT>(dst_l);
+    box.top = static_cast<UINT>(dst_t);
+    box.front = 0;
+    box.right = static_cast<UINT>(dst_r);
+    box.bottom = static_cast<UINT>(dst_b);
+    box.back = 1;
+
+    context->CopySubresourceRegion(cursor_staging_tex.Get(), 0, 0, 0, 0,
+                                   bgra_desktop_tex.Get(), 0, &box);
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(context->Map(cursor_staging_tex.Get(), 0, D3D11_MAP_READ, 0,
+                            &mapped))) {
+      return;
+    }
+
+    const BYTE* src_bg = static_cast<const BYTE*>(mapped.pData);
+    for (int r = 0; r < copy_h; ++r) {
+      std::memcpy(cursor_blend_buf.data() +
+                      static_cast<size_t>(r * copy_w * 4),
+                  src_bg + static_cast<size_t>(r) * mapped.RowPitch,
+                  static_cast<size_t>(copy_w * 4));
+    }
+    context->Unmap(cursor_staging_tex.Get(), 0);
+
+    const size_t pitch = static_cast<size_t>(pointer_shape_info.Pitch);
+    const size_t shape_size = pointer_shape_buf.size();
+
+    for (int row = 0; row < copy_h; ++row) {
+      const int cy = (dst_t - pointer_y) + row;
+      for (int col = 0; col < copy_w; ++col) {
+        const int cx = (dst_l - pointer_x) + col;
+        uint8_t* dst = &cursor_blend_buf[static_cast<size_t>((row * copy_w + col) * 4)];
+
+        if (pointer_shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+          const size_t off = static_cast<size_t>(cy) * pitch +
+                             static_cast<size_t>(cx) * 4;
+          if (off + 3 >= shape_size) continue;
+          const uint32_t a = pointer_shape_buf[off + 3];
+          if (a == 255) {
+            dst[0] = pointer_shape_buf[off + 0];
+            dst[1] = pointer_shape_buf[off + 1];
+            dst[2] = pointer_shape_buf[off + 2];
+            dst[3] = 255;
+          } else if (a > 0) {
+            const uint32_t inv = 255 - a;
+            dst[0] = static_cast<uint8_t>((pointer_shape_buf[off + 0] * a + dst[0] * inv) / 255);
+            dst[1] = static_cast<uint8_t>((pointer_shape_buf[off + 1] * a + dst[1] * inv) / 255);
+            dst[2] = static_cast<uint8_t>((pointer_shape_buf[off + 2] * a + dst[2] * inv) / 255);
+            dst[3] = 255;
+          }
+        } else if (pointer_shape_info.Type ==
+                   DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+          const size_t off = static_cast<size_t>(cy) * pitch +
+                             static_cast<size_t>(cx) * 4;
+          if (off + 3 >= shape_size) continue;
+          if (pointer_shape_buf[off + 3] != 0) {
+            dst[0] ^= pointer_shape_buf[off + 0];
+            dst[1] ^= pointer_shape_buf[off + 1];
+            dst[2] ^= pointer_shape_buf[off + 2];
+          } else {
+            dst[0] = pointer_shape_buf[off + 0];
+            dst[1] = pointer_shape_buf[off + 1];
+            dst[2] = pointer_shape_buf[off + 2];
+            dst[3] = 255;
+          }
+        } else if (pointer_shape_info.Type ==
+                   DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+          const size_t and_off = static_cast<size_t>(cy) * pitch +
+                                 static_cast<size_t>(cx >> 3);
+          const size_t xor_off = static_cast<size_t>(cy + cur_h) * pitch +
+                                 static_cast<size_t>(cx >> 3);
+          if (and_off >= shape_size || xor_off >= shape_size) continue;
+          const uint8_t mask = static_cast<uint8_t>(0x80 >> (cx & 7));
+          const bool and_bit = (pointer_shape_buf[and_off] & mask) != 0;
+          const bool xor_bit = (pointer_shape_buf[xor_off] & mask) != 0;
+          if (!and_bit && !xor_bit) {
+            dst[0] = 0;
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 255;
+          } else if (!and_bit && xor_bit) {
+            dst[0] = 255;
+            dst[1] = 255;
+            dst[2] = 255;
+            dst[3] = 255;
+          } else if (and_bit && xor_bit) {
+            dst[0] ^= 255;
+            dst[1] ^= 255;
+            dst[2] ^= 255;
+          }
+        }
+      }
+    }
+
+    context->UpdateSubresource(bgra_composed_tex.Get(), 0, &box,
+                               cursor_blend_buf.data(),
+                               static_cast<UINT>(copy_w * 4), 0);
   }
 
   bool ConvertBgraToNv12(ID3D11Texture2D* bgra_tex) {
@@ -949,19 +1160,44 @@ void HwVideoStreamer::WorkerLoop(uint16_t port) {
 
     bool converted = false;
     if (SUCCEEDED(acq_hr) && desktop_res) {
-      // Skip cursor-only metadata wakes after initial frame is sent to avoid
-      // re-encoding unchanged pixels and adding Wi-Fi queue latency.
+      const bool cursor_changed = pipeline.UpdatePointerInfo(frame_info);
       const bool pixels_updated =
           !have_initial_frame || frame_info.LastPresentTime.QuadPart != 0;
-      if (pixels_updated) {
-        ComPtr<ID3D11Texture2D> bgra_tex;
-        if (SUCCEEDED(desktop_res.As(&bgra_tex)) && bgra_tex) {
-          converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
+      const bool should_emit =
+          pixels_updated || (have_initial_frame && cursor_changed && pipeline.has_bgra_desktop);
+
+      if (should_emit) {
+        bool converted_direct = false;
+        if (pixels_updated) {
+          ComPtr<ID3D11Texture2D> bgra_tex;
+          if (SUCCEEDED(desktop_res.As(&bgra_tex)) && bgra_tex) {
+            D3D11_TEXTURE2D_DESC td = {};
+            bgra_tex->GetDesc(&td);
+            if (pipeline.bgra_desktop_tex && pipeline.bgra_composed_tex &&
+                td.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+                static_cast<int>(td.Width) == pipeline.src_w &&
+                static_cast<int>(td.Height) == pipeline.src_h) {
+              pipeline.context->CopyResource(pipeline.bgra_desktop_tex.Get(),
+                                             bgra_tex.Get());
+              pipeline.has_bgra_desktop = true;
+            } else {
+              // HDR / non-BGRA fallback: convert directly without cursor copy.
+              pipeline.has_bgra_desktop = false;
+              converted = pipeline.ConvertBgraToNv12(bgra_tex.Get());
+              if (converted) have_initial_frame = true;
+              converted_direct = true;
+            }
+          }
+        }
+        if (!converted_direct && pipeline.has_bgra_desktop) {
+          pipeline.CompositeCursorOntoComposedTex();
+          converted =
+              pipeline.ConvertBgraToNv12(pipeline.bgra_composed_tex.Get());
           if (converted) have_initial_frame = true;
         }
       }
       pipeline.duplication->ReleaseFrame();
-      if (!pixels_updated) {
+      if (!should_emit) {
         out_frames.clear();
         pipeline.DrainPendingOutputs(&out_frames);
         if (!out_frames.empty()) {

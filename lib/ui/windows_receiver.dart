@@ -571,6 +571,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
         'pointerId': event.pointerId,
         'activeTouchMask': event.activeTouchMask,
         'sequence': event.sequence,
+        'penButtons': event.penButtons,
       });
     } catch (e) {
       debugPrint("Failed to inject event: $e");

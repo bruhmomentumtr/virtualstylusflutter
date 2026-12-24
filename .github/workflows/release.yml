@@ -46,31 +46,6 @@ jobs:
           name: android-release
           path: VirtualStylus-android-arm64.apk
 
-  build_linux:
-    name: Build & Zip Linux App
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install dependencies
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev zip
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          cache: true
-      - run: flutter pub get
-      - run: flutter build linux --release
-      - name: Zip Linux release bundle
-        run: |
-          cd build/linux/x64/release/bundle
-          zip -r "$GITHUB_WORKSPACE/VirtualStylus-linux-x64.zip" .
-          ls -lh "$GITHUB_WORKSPACE/VirtualStylus-linux-x64.zip"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-release
-          path: VirtualStylus-linux-x64.zip
-
   build_windows:
     name: Build & Zip Windows App
     runs-on: windows-latest
@@ -151,7 +126,7 @@ jobs:
 
   publish_release:
     name: Publish GitHub Release
-    needs: [build_android, build_linux, build_windows]
+    needs: [build_android, build_windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -201,7 +176,7 @@ jobs:
               gh release edit "${TAG}" \
                 --repo "${GITHUB_REPOSITORY}" \
                 --title "${TITLE}" \
-                --notes "Otomatik build (${SHORT_SHA}) — Android APK, Windows x64 ZIP ve Linux x64 ZIP." \
+                --notes "Otomatik build (${SHORT_SHA}) — Android APK ve Windows x64 ZIP." \
                 --prerelease
             else
               gh release edit "${TAG}" \
@@ -214,7 +189,7 @@ jobs:
                 --repo "${GITHUB_REPOSITORY}" \
                 --target "${GITHUB_SHA}" \
                 --title "${TITLE}" \
-                --notes "Otomatik build (${SHORT_SHA}) — Android APK, Windows x64 ZIP ve Linux x64 ZIP." \
+                --notes "Otomatik build (${SHORT_SHA}) — Android APK ve Windows x64 ZIP." \
                 --prerelease
             else
               gh release create "${TAG}" release-assets/* \

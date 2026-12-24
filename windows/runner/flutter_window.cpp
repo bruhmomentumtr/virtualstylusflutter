@@ -410,6 +410,22 @@ void FlutterWindow::ClearAllTouches() {
   has_touch_seq_ = false;
   last_touch_seq_ = 0;
   last_touch_tick_ = 0;
+
+  if (pointer_device_ != nullptr && pen_in_contact_) {
+    POINTER_TYPE_INFO penUp = {};
+    penUp.type = PT_PEN;
+    penUp.penInfo.pointerInfo.pointerType = PT_PEN;
+    penUp.penInfo.pointerInfo.pointerId = 1;
+    penUp.penInfo.pointerInfo.ptPixelLocation.x = last_pen_x_;
+    penUp.penInfo.pointerInfo.ptPixelLocation.y = last_pen_y_;
+    penUp.penInfo.pointerInfo.pointerFlags =
+        POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+    penUp.penInfo.penFlags = PEN_FLAG_NONE;
+    penUp.penInfo.penMask = PEN_MASK_PRESSURE;
+    penUp.penInfo.pressure = 0;
+    InjectSyntheticPointerInput(pointer_device_, &penUp, 1);
+  }
+  pen_in_contact_ = false;
 }
 
 bool FlutterWindow::OnCreate() {
@@ -686,13 +702,52 @@ bool FlutterWindow::OnCreate() {
             return;
           }
 
+          int penButtons = getOptionalInt("penButtons", 0);
+          UINT32 penFlags = PEN_FLAG_NONE;
+          if (kind == 2) {
+            // Inverted stylus tail = eraser
+            penFlags |= PEN_FLAG_INVERTED | PEN_FLAG_ERASER;
+          }
+          if ((penButtons & 1) != 0) {
+            // Stylus side / barrel button
+            penFlags |= PEN_FLAG_BARREL;
+          }
+
+          // Deduplicate redundant UP/CANCEL packets sent over UDP.
+          if ((action == 2 || action == 3) && !pen_in_contact_) {
+            result->Success();
+            return;
+          }
+
+          // If hover or a fresh DOWN arrives while Windows still thinks pen is
+          // down (previous UP lost over UDP), cleanly lift first.
+          if ((action == 0 || action == 4) && pen_in_contact_) {
+            POINTER_TYPE_INFO liftInfo = {};
+            liftInfo.type = PT_PEN;
+            liftInfo.penInfo.pointerInfo.pointerType = PT_PEN;
+            liftInfo.penInfo.pointerInfo.pointerId = 1;
+            liftInfo.penInfo.pointerInfo.ptPixelLocation.x = last_pen_x_;
+            liftInfo.penInfo.pointerInfo.ptPixelLocation.y = last_pen_y_;
+            liftInfo.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            liftInfo.penInfo.penFlags = penFlags;
+            liftInfo.penInfo.penMask = PEN_MASK_PRESSURE;
+            liftInfo.penInfo.pressure = 0;
+            InjectSyntheticPointerInput(pointer_device_, &liftInfo, 1);
+            pen_in_contact_ = false;
+          }
+
+          // Promote MOVE to DOWN if initial DOWN packet was lost over UDP.
+          if (action == 1 && !pen_in_contact_) {
+            action = 0;
+          }
+
           POINTER_TYPE_INFO pointerInfo = {};
           pointerInfo.type = PT_PEN;
           pointerInfo.penInfo.pointerInfo.pointerType = PT_PEN;
           pointerInfo.penInfo.pointerInfo.pointerId = 1;
           pointerInfo.penInfo.pointerInfo.ptPixelLocation.x = px;
           pointerInfo.penInfo.pointerInfo.ptPixelLocation.y = py;
-          pointerInfo.penInfo.penFlags = PEN_FLAG_NONE;
+          pointerInfo.penInfo.penFlags = penFlags;
           pointerInfo.penInfo.penMask = PEN_MASK_PRESSURE;
           pointerInfo.penInfo.pressure = static_cast<UINT32>(
               std::clamp(pressure, 0.0, 1.0) * 1024.0);
@@ -706,18 +761,31 @@ bool FlutterWindow::OnCreate() {
                 POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE;
           } else if (action == 2) {
             pointerInfo.penInfo.pointerInfo.pointerFlags = POINTER_FLAG_UP;
+            pointerInfo.penInfo.pressure = 0;
           } else if (action == 4) {
             pointerInfo.penInfo.pointerInfo.pointerFlags =
                 POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE;
+            pointerInfo.penInfo.pressure = 0;
           } else {
             pointerInfo.penInfo.pointerInfo.pointerFlags =
                 POINTER_FLAG_UP | POINTER_FLAG_CANCELED;
+            pointerInfo.penInfo.pressure = 0;
           }
 
           BOOL success = InjectSyntheticPointerInput(pointer_device_, &pointerInfo, 1);
           if (success) {
+            if (action == 0 || action == 1) {
+              pen_in_contact_ = true;
+              last_pen_x_ = px;
+              last_pen_y_ = py;
+            } else if (action == 2 || action == 3) {
+              pen_in_contact_ = false;
+            }
             result->Success();
           } else {
+            if (action == 2 || action == 3) {
+              pen_in_contact_ = false;
+            }
             result->Error("INJECT_FAILED", "Failed to inject pointer input");
           }
         } else {

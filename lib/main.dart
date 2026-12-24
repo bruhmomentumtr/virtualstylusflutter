@@ -35,7 +35,13 @@ class VirtualStylusApp extends StatelessWidget {
     } else {
       return const Scaffold(
         body: Center(
-          child: Text('Unsupported Platform. Please run on Windows or Android.'),
+          child: Padding(
+            padding: EdgeInsets.all(24.0),
+            child: Text(
+              'VirtualStylus şu anda yalnızca Windows (Alıcı) ve Android (Tablet) platformlarını desteklemektedir.',
+              textAlign: TextAlign.center,
+            ),
+          ),
         ),
       );
     }

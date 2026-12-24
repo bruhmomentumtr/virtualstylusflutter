@@ -71,6 +71,12 @@ class FlutterWindow : public Win32Window {
   uint16_t last_touch_seq_ = 0;
   ULONGLONG last_touch_tick_ = 0;
 
+  // Track active pen contact so redundant UP packets are deduplicated and
+  // disconnects or missed UPs never leave the pen stuck down on Windows.
+  bool pen_in_contact_ = false;
+  LONG last_pen_x_ = 0;
+  LONG last_pen_y_ = 0;
+
   HwVideoStreamer hw_video_streamer_;
 };
 
