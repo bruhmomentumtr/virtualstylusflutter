@@ -28,7 +28,7 @@ class VirtualStylusApp extends StatelessWidget {
   }
 
   Widget _getHomeScreen() {
-    if (Platform.isWindows) {
+    if (Platform.isWindows || Platform.isLinux) {
       return const WindowsReceiverScreen();
     } else if (Platform.isAndroid) {
       return const AndroidTransmitterScreen();
@@ -38,7 +38,7 @@ class VirtualStylusApp extends StatelessWidget {
           child: Padding(
             padding: EdgeInsets.all(24.0),
             child: Text(
-              'VirtualStylus şu anda yalnızca Windows (Alıcı) ve Android (Tablet) platformlarını desteklemektedir.',
+              'VirtualStylus şu anda Windows / Linux (Alıcı) ve Android (Tablet) platformlarını desteklemektedir.',
               textAlign: TextAlign.center,
             ),
           ),

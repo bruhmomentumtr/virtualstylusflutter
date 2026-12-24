@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -11,6 +12,7 @@ import '../core/network/webrtc_signaler.dart';
 import '../core/network/stream_quality.dart';
 import '../core/network/ipv4_utils.dart';
 import '../core/network/lan_discovery.dart';
+import '../core/network/linux_hw_video_streamer.dart';
 
 class MonitorInfo {
   final int index;
@@ -50,6 +52,15 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   final UdpServer _server = UdpServer(port: VirtualStylusPorts.stylusUdp);
   late final LanDiscoveryResponder _discoveryResponder;
   static const MethodChannel _channel = MethodChannel('com.virtualstylus/pen');
+  bool get _isLinux => Platform.isLinux;
+
+  // Linux-specific uinput & GPU streaming status
+  LinuxHwVideoStreamer? _linuxHwStreamer;
+  bool _linuxUinputReady = true;
+  String _linuxUinputError = '';
+  String _linuxSessionType = 'unknown';
+  String _linuxDisplayEnv = ':0';
+  bool _linuxPopupShownOnce = false;
 
   // Network adapter selection & dynamic QR
   List<NetworkAdapterInfo> _adapters = const [];
@@ -62,7 +73,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   String? _selectedMonitorDeviceName;
   bool _isScanningMonitors = false;
 
-  // Video Streaming (Native HW DXGI+MF primary, WebRTC fallback)
+  // Video Streaming (Native HW DXGI+MF on Windows / ffmpeg NVENC+VAAPI on Linux X11, WebRTC fallback)
   bool _enableScreenMirroring = true;
   bool _peerMirrorEnabled = true;
   bool _usingNativeHwStream = false;
@@ -157,10 +168,59 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     };
   }
 
+  LinuxHwStreamConfig _buildLinuxHwStreamConfig() {
+    final args = _buildHwStreamArgs();
+    final mon = _selectedMonitor;
+    return LinuxHwStreamConfig(
+      useHevc: args['useHevc'] == true,
+      targetHeight: (args['targetHeight'] as int?) ?? 0,
+      fps: (args['fps'] as int?) ?? 60,
+      maxMbps: (args['maxMbps'] as int?) ?? 12,
+      monitorLeft: mon?.left ?? 0,
+      monitorTop: mon?.top ?? 0,
+      monitorWidth: mon?.width ?? _captureSourceWidth,
+      monitorHeight: mon?.height ?? _captureSourceHeight,
+      displayEnv: _linuxDisplayEnv,
+      port: VirtualStylusPorts.hwVideoTcp,
+    );
+  }
+
+  Future<void> _startHwStreamNative() async {
+    if (_isLinux) {
+      final ok = await (_linuxHwStreamer?.start(_buildLinuxHwStreamConfig()) ??
+          Future.value(false));
+      if (!ok) {
+        throw StateError('Linux GPU hardware streamer failed to start');
+      }
+      return;
+    }
+    await _channel.invokeMethod('startHwStream', _buildHwStreamArgs());
+  }
+
+  Future<void> _updateHwStreamNative() async {
+    if (_isLinux) {
+      await _linuxHwStreamer?.updateConfig(_buildLinuxHwStreamConfig());
+      return;
+    }
+    await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+  }
+
+  Future<Map<dynamic, dynamic>?> _getHwStreamStatsNative() async {
+    if (_isLinux) {
+      return _linuxHwStreamer?.getStats();
+    }
+    final raw = await _channel.invokeMethod('getHwStreamStats');
+    return raw is Map ? raw : null;
+  }
+
   Future<void> _stopHwStream() async {
     _usingNativeHwStream = false;
     try {
-      await _channel.invokeMethod('stopHwStream');
+      if (_isLinux) {
+        await _linuxHwStreamer?.stop();
+      } else {
+        await _channel.invokeMethod('stopHwStream');
+      }
     } catch (_) {}
   }
 
@@ -202,7 +262,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     if (!forceRestart) {
       if (desiredHw && _usingNativeHwStream && _activeStreamCodec == desiredCodec) {
         try {
-          await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+          await _updateHwStreamNative();
         } catch (_) {}
         return;
       }
@@ -227,7 +287,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     if (_shouldUseNativeHwStream) {
       _closeWebRtc();
       try {
-        await _channel.invokeMethod('startHwStream', _buildHwStreamArgs());
+        await _startHwStreamNative();
         if (gen != _streamGeneration || !_isMirroringActive || _connectedIp == null) {
           await _stopHwStream();
           return;
@@ -403,7 +463,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       if (_isMirroringActive) {
         if (_usingNativeHwStream) {
           try {
-            await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+            await _updateHwStreamNative();
           } catch (e) {
             debugPrint('Failed to switch HW stream monitor: $e');
           }
@@ -460,6 +520,9 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
   @override
   void initState() {
     super.initState();
+    if (_isLinux) {
+      _linuxHwStreamer = LinuxHwVideoStreamer();
+    }
     _detectScreenDimensions();
     _discoveryResponder = LanDiscoveryResponder(
       port: VirtualStylusPorts.discoveryUdp,
@@ -471,10 +534,45 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     _initAll();
   }
 
+  Future<void> _loadLinuxStatus({bool reinit = false}) async {
+    if (!_isLinux) return;
+    try {
+      final raw = await _channel.invokeMethod(
+        reinit ? 'reinitLinuxInput' : 'getLinuxStatus',
+      );
+      if (raw is Map && mounted) {
+        setState(() {
+          _linuxUinputReady = raw['uinputReady'] == true;
+          _linuxUinputError = (raw['uinputError'] as String?) ?? '';
+          _linuxSessionType = (raw['sessionType'] as String?) ?? 'unknown';
+          _linuxDisplayEnv = (raw['displayEnv'] as String?) ?? ':0';
+        });
+      }
+    } catch (e) {
+      debugPrint('Failed to query Linux status: $e');
+    }
+  }
+
+  Future<void> _maybeShowLinuxWarningOnStart() async {
+    if (!_isLinux || _linuxPopupShownOnce || !mounted) return;
+    _linuxPopupShownOnce = true;
+    final prefs = await SharedPreferences.getInstance();
+    final hidePopup = prefs.getBool('hideLinuxWarningDialog') ?? false;
+    if (hidePopup && _linuxUinputReady) return;
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        _showLinuxWarningDialog();
+      }
+    });
+  }
+
   Future<void> _initAll() async {
     await _loadPrefs();
+    await _loadLinuxStatus();
     await _refreshMonitors();
-    _detectCodecCapabilities();
+    await _detectCodecCapabilities();
+    await _maybeShowLinuxWarningOnStart();
     await _initServer();
     await _startSignalingServer();
     await _discoveryResponder.start();
@@ -537,7 +635,11 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     Map<String, bool> hwMap = {};
     Map<String, List<String>> engineMap = {};
     try {
-      final raw = await _channel.invokeMethod('getHardwareEncoders');
+      final dynamic raw = _isLinux
+          ? (await _linuxHwStreamer!.probeHardwareEncoders(
+              sessionType: _linuxSessionType,
+            )).toCapabilityMap()
+          : await _channel.invokeMethod('getHardwareEncoders');
       if (raw is Map) {
         for (final entry in raw.entries) {
           final key = entry.key.toString();
@@ -563,8 +665,8 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     for (final codec in VideoCodecPreference.values) {
       if (codec == VideoCodecPreference.auto) continue;
       final isHw = hwMap[codec.name] == true;
-      // Native DXGI+MediaFoundation streamer supports H264 and H265 (HEVC)
-      // directly in hardware even when libwebrtc doesn't expose H265.
+      // Native streamer (Windows DXGI+MF / Linux X11 ffmpeg NVENC+VAAPI)
+      // supports H264 and H265 (HEVC) directly in hardware.
       final nativeHwSupported = isHw &&
           (codec == VideoCodecPreference.h264 ||
               codec == VideoCodecPreference.h265);
@@ -670,7 +772,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
       if (_shouldUseNativeHwStream && _usingNativeHwStream) {
         _activeStreamCodec = _effectiveCodec;
         try {
-          await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+          await _updateHwStreamNative();
         } catch (e) {
           debugPrint('Failed to update HW stream codec: $e');
         }
@@ -704,7 +806,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
 
     if (_isMirroringActive && _usingNativeHwStream) {
       try {
-        await _channel.invokeMethod('updateHwStream', _buildHwStreamArgs());
+        await _updateHwStreamNative();
       } catch (e) {
         debugPrint('Failed to update HW stream quality: $e');
       }
@@ -967,7 +1069,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     _statsTimer = Timer.periodic(const Duration(seconds: 1), (_) async {
       if (_usingNativeHwStream) {
         try {
-          final raw = await _channel.invokeMethod('getHwStreamStats');
+          final raw = await _getHwStreamStatsNative();
           if (raw is Map && mounted) {
             final fps = (raw['fps'] as num?)?.toDouble() ?? 0.0;
             final w = (raw['width'] as num?)?.toInt() ?? 0;
@@ -975,10 +1077,13 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
             final hevc = raw['hevc'] == true;
             final encMs = (raw['encodeMs'] as num?)?.toDouble() ?? 0.0;
             final mbps = (raw['mbps'] as num?)?.toDouble() ?? 0.0;
+            final encName = (raw['encoderName'] as String?) ?? '';
             final codecLabel = hevc ? 'H265 HW' : 'H264 HW';
+            final tag = encName.isNotEmpty ? '$codecLabel ($encName)' : codecLabel;
+            final encPart = encMs > 0.05 ? ' • ${encMs.toStringAsFixed(1)}ms enc' : '';
             setState(() {
               _liveStatsSummary =
-                  '${fps.round()} fps • ${w}x$h • $codecLabel • ${encMs.toStringAsFixed(1)}ms enc • ${mbps.toStringAsFixed(1)} Mbps';
+                  '${fps.round()} fps • ${w}x$h • $tag$encPart • ${mbps.toStringAsFixed(1)} Mbps';
             });
           }
         } catch (_) {}
@@ -1477,6 +1582,358 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
     );
   }
 
+  static const String _kLinuxUdevCommand =
+      'echo \'KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"\' | sudo tee /etc/udev/rules.d/99-virtualstylus.rules && sudo usermod -aG input \$USER && sudo udevadm control --reload-rules && sudo udevadm trigger';
+  static const String _kLinuxQuickChmodCommand =
+      'sudo modprobe uinput && sudo chmod 0666 /dev/uinput';
+
+  void _copyLinuxCommand(String cmd, String label) {
+    Clipboard.setData(ClipboardData(text: cmd));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('$label panoya kopyalandı.'),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    }
+  }
+
+  Future<void> _showLinuxWarningDialog() async {
+    if (!mounted) return;
+    final prefs = await SharedPreferences.getInstance();
+    bool dontShowAgain = prefs.getBool('hideLinuxWarningDialog') ?? false;
+    if (!mounted) return;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final probe = _linuxHwStreamer?.probeResult;
+            final sessionLabel = _linuxSessionType == 'wayland'
+                ? 'Wayland'
+                : (_linuxSessionType == 'x11' ? 'X11' : _linuxSessionType);
+            final hasGpu = probe?.hasAnyGpuEncoder == true;
+            final gpuTags = <String>[
+              if (probe?.h264Tag != null) 'H.264 (${probe!.h264Tag})',
+              if (probe?.h265Tag != null) 'H.265 (${probe!.h265Tag})',
+            ];
+
+            Widget buildSection({
+              required IconData icon,
+              required Color color,
+              required String title,
+              required String body,
+              Widget? extra,
+            }) {
+              return Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 10),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: color.withOpacity(0.08),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: color.withOpacity(0.32)),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(icon, color: color, size: 18),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            title,
+                            style: TextStyle(
+                              color: color,
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      body,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        height: 1.4,
+                      ),
+                    ),
+                    if (extra != null) ...[
+                      const SizedBox(height: 8),
+                      extra,
+                    ],
+                  ],
+                ),
+              );
+            }
+
+            final String gpuTitle;
+            final String gpuBody;
+            final Color gpuColor;
+            if (hasGpu) {
+              gpuTitle = 'GPU Donanım Akışı Hazır ($sessionLabel • ${gpuTags.join(', ')})';
+              gpuBody =
+                  'X11 oturumunda ffmpeg GPU kodlayıcı algılandı. Ekran görüntüsü düşük gecikmeli Native GPU akışı (TCP 4002) ile aktarılabilir.';
+              gpuColor = Colors.greenAccent;
+            } else if (_linuxSessionType == 'wayland') {
+              gpuTitle = 'Ekran Aktarımı: WebRTC CPU Modu (Wayland)';
+              gpuBody =
+                  'Wayland oturumunda X11/ffmpeg donanım yakalama çalışmaz ve Linux WebRTC kütüphanesinde GPU kodlayıcı kapalıdır. Ekran paylaşımı WebRTC (CPU) üzerinden çalışır; Windows\'a göre daha yüksek CPU kullanımı ve gecikme görülebilir. GPU donanım akışı için X11 oturumu + ffmpeg önerilir.';
+              gpuColor = Colors.amberAccent;
+            } else if (probe?.ffmpegAvailable == false) {
+              gpuTitle = 'Ekran Aktarımı: WebRTC CPU Modu (ffmpeg bulunamadı)';
+              gpuBody =
+                  'Linux WebRTC kütüphanesi GPU kodlamayı desteklemediği için şu an CPU ile yayın yapılır. X11 üzerinde NVENC / VA-API GPU hızlandırma için sisteminize "ffmpeg" kurup uygulamayı yeniden başlatabilirsiniz.';
+              gpuColor = Colors.amberAccent;
+            } else {
+              gpuTitle = 'Ekran Aktarımı: WebRTC CPU Modu ($sessionLabel)';
+              gpuBody =
+                  'Çalışan bir NVENC / VA-API / QSV donanım kodlayıcısı bulunamadı ve Linux WebRTC kütüphanesi yalnızca CPU kodlamayı destekler. Ekran yayını WebRTC (CPU) ile çalışacaktır.';
+              gpuColor = Colors.amberAccent;
+            }
+
+            return AlertDialog(
+              backgroundColor: const Color(0xFF141826),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: BorderSide(color: Colors.amberAccent.withOpacity(0.35)),
+              ),
+              title: const Row(
+                children: [
+                  Icon(Icons.warning_amber_rounded, color: Colors.amberAccent, size: 24),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Linux Sürümü Bilgilendirme & Sınırlamalar',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 520,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'VirtualStylus Linux sürümü deneysel destekle çalışır. Windows sürümüne kıyasla aşağıdaki farkları ve gerekli izinleri göz önünde bulundurun:',
+                        style: TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      const SizedBox(height: 12),
+                      buildSection(
+                        icon: _linuxUinputReady
+                            ? Icons.check_circle_outline
+                            : Icons.lock_outline,
+                        color: _linuxUinputReady
+                            ? Colors.greenAccent
+                            : Colors.redAccent,
+                        title: _linuxUinputReady
+                            ? 'Sanal Kalem & Dokunmatik (/dev/uinput): Hazır'
+                            : 'Sanal Kalem İzni Eksik (/dev/uinput)',
+                        body: _linuxUinputReady
+                            ? 'Basınç, eğim (tilt), silgi ucu, yan tuş, çoklu dokunmatik ve kısayollar kernel (/dev/uinput) üzerinden aktif.'
+                            : '${_linuxUinputError.isNotEmpty ? _linuxUinputError : '/dev/uinput erişimi yok.'}\nKalemin çalışması için tek seferlik kalıcı udev kuralı ekleyin (oturumu yeniden açın) veya geçici test komutunu çalıştırın:',
+                        extra: _linuxUinputReady
+                            ? null
+                            : Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 8,
+                                    children: [
+                                      OutlinedButton.icon(
+                                        onPressed: () => _copyLinuxCommand(
+                                          _kLinuxUdevCommand,
+                                          'Kalıcı udev komutu',
+                                        ),
+                                        icon: const Icon(Icons.copy, size: 14),
+                                        label: const Text(
+                                          'Kalıcı udev Komutunu Kopyala',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: Colors.amberAccent,
+                                          side: BorderSide(
+                                            color: Colors.amberAccent.withOpacity(0.5),
+                                          ),
+                                        ),
+                                      ),
+                                      OutlinedButton.icon(
+                                        onPressed: () => _copyLinuxCommand(
+                                          _kLinuxQuickChmodCommand,
+                                          'Hızlı test komutu',
+                                        ),
+                                        icon: const Icon(Icons.terminal, size: 14),
+                                        label: const Text(
+                                          'Geçici Test Komutu (chmod)',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor: Colors.lightBlueAccent,
+                                          side: BorderSide(
+                                            color: Colors.lightBlueAccent.withOpacity(0.5),
+                                          ),
+                                        ),
+                                      ),
+                                      ElevatedButton.icon(
+                                        onPressed: () async {
+                                          await _loadLinuxStatus(reinit: true);
+                                          setDialogState(() {});
+                                        },
+                                        icon: const Icon(Icons.refresh, size: 15),
+                                        label: const Text(
+                                          'İzni Tekrar Kontrol Et',
+                                          style: TextStyle(fontSize: 11),
+                                        ),
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor: Colors.blueAccent,
+                                          foregroundColor: Colors.white,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                      ),
+                      buildSection(
+                        icon: hasGpu ? Icons.bolt : Icons.memory,
+                        color: gpuColor,
+                        title: gpuTitle,
+                        body: gpuBody,
+                      ),
+                      buildSection(
+                        icon: Icons.monitor,
+                        color: Colors.lightBlueAccent,
+                        title: 'Çoklu Monitör & Masaüstü Ortamı Notu',
+                        body:
+                            'Çoklu monitörde özellikle Wayland oturumlarında (GNOME/KDE) sanal kalemin tam hizalanması için sistem ayarlarından "Grafik Tablet → Ekran Eşleme" seçeneğinden hedef monitörü eşlemeniz gerekebilir. "Yalnızca Stylus" modu her masaüstü ortamında sorunsuz çalışır.',
+                      ),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        controlAffinity: ListTileControlAffinity.leading,
+                        value: dontShowAgain,
+                        activeColor: Colors.blueAccent,
+                        title: const Text(
+                          'Bu uyarıyı başlangıçta bir daha gösterme (izin eksik değilse)',
+                          style: TextStyle(color: Colors.white70, fontSize: 12),
+                        ),
+                        onChanged: (val) async {
+                          final next = val ?? false;
+                          setDialogState(() => dontShowAgain = next);
+                          await prefs.setBool('hideLinuxWarningDialog', next);
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(),
+                  child: const Text('Anladım'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildLinuxStatusCard() {
+    if (!_isLinux) return const SizedBox.shrink();
+    final probe = _linuxHwStreamer?.probeResult;
+    final hasGpu = probe?.hasAnyGpuEncoder == true;
+    final sessionLabel = _linuxSessionType == 'wayland'
+        ? 'Wayland'
+        : (_linuxSessionType == 'x11' ? 'X11' : _linuxSessionType);
+
+    if (!_linuxUinputReady) {
+      return Container(
+        width: 400,
+        margin: const EdgeInsets.only(top: 12),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: Colors.redAccent.withOpacity(0.12),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.redAccent.withOpacity(0.5)),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.warning_amber_rounded, color: Colors.redAccent, size: 22),
+            const SizedBox(width: 10),
+            const Expanded(
+              child: Text(
+                'Linux: /dev/uinput izni yok — Kalem aktarımı için tek seferlik izin gerekli.',
+                style: TextStyle(color: Colors.white, fontSize: 12),
+              ),
+            ),
+            const SizedBox(width: 8),
+            TextButton(
+              onPressed: _showLinuxWarningDialog,
+              style: TextButton.styleFrom(
+                foregroundColor: Colors.amberAccent,
+                visualDensity: VisualDensity.compact,
+              ),
+              child: const Text('Düzelt'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final gpuSummary = hasGpu
+        ? 'GPU: ${probe?.h264Tag ?? probe?.h265Tag}'
+        : 'WebRTC CPU';
+    final badgeColor = hasGpu ? Colors.lightBlueAccent : Colors.amberAccent;
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: InkWell(
+        onTap: _showLinuxWarningDialog,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          decoration: BoxDecoration(
+            color: badgeColor.withOpacity(0.1),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: badgeColor.withOpacity(0.32)),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.info_outline, color: badgeColor, size: 15),
+              const SizedBox(width: 6),
+              Text(
+                'Linux ($sessionLabel • $gpuSummary) • Sınırlamalar & İzinler',
+                style: TextStyle(
+                  color: badgeColor,
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final validLocalIp = isValidIpv4(_localIp);
@@ -1521,6 +1978,7 @@ class _WindowsReceiverScreenState extends State<WindowsReceiverScreen> {
                       ),
                       const SizedBox(height: 14),
                       _buildModeBadge(),
+                      if (_isLinux) _buildLinuxStatusCard(),
                       const SizedBox(height: 22),
 
                       Container(

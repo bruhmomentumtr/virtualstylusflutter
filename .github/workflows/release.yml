@@ -124,9 +124,35 @@ jobs:
           name: windows-release
           path: VirtualStylus-windows-x64.zip
 
+  build_linux:
+    name: Build & Zip Linux App
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev zip
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - name: Zip Linux release bundle
+        run: |
+          OUT_ZIP="$GITHUB_WORKSPACE/VirtualStylus-linux-x64.zip"
+          rm -f "$OUT_ZIP"
+          (cd build/linux/x64/release/bundle && zip -qr "$OUT_ZIP" .)
+          ls -lh "$OUT_ZIP"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: VirtualStylus-linux-x64.zip
+
   publish_release:
     name: Publish GitHub Release
-    needs: [build_android, build_windows]
+    needs: [build_android, build_windows, build_linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,7 +202,7 @@ jobs:
               gh release edit "${TAG}" \
                 --repo "${GITHUB_REPOSITORY}" \
                 --title "${TITLE}" \
-                --notes "Otomatik build (${SHORT_SHA}) — Android APK ve Windows x64 ZIP." \
+                --notes "Otomatik build (${SHORT_SHA}) — Android APK, Windows x64 ZIP ve Linux x64 ZIP." \
                 --prerelease
             else
               gh release edit "${TAG}" \
@@ -189,7 +215,7 @@ jobs:
                 --repo "${GITHUB_REPOSITORY}" \
                 --target "${GITHUB_SHA}" \
                 --title "${TITLE}" \
-                --notes "Otomatik build (${SHORT_SHA}) — Android APK ve Windows x64 ZIP." \
+                --notes "Otomatik build (${SHORT_SHA}) — Android APK, Windows x64 ZIP ve Linux x64 ZIP." \
                 --prerelease
             else
               gh release create "${TAG}" release-assets/* \
